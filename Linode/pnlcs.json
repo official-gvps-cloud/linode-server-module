@@ -1,0 +1,13 @@
+{
+    "name": "linode",
+    "type": "server",
+    "class": "Modules\\Servers\\Linode\\LinodeModule",
+    "version": "1.0.0",
+    "display_name": "Linode (Akamai)",
+    "description": "Sell and provision Linode compute instances through the Linode API v4.",
+    "author": { "name": "GVPS" },
+    "requires": {
+        "pnlcs": ">=1.36 <2",
+        "contracts": ["config@1", "panel@1", "retry@1"]
+    }
+}

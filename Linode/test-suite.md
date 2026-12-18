@@ -1,0 +1,197 @@
+# Building and testing the Linode server module
+
+How the Linode (Akamai) server module in `modules/Servers/Linode/` is built,
+linted, tested and packaged. It mirrors what has actually been run for every
+change to the module, not an aspirational process.
+
+---
+
+## 1. What is in the module
+
+| File | Role |
+|---|---|
+| `LinodeModule.php` | The PNLCS server module: lifecycle (create, suspend, unsuspend, terminate, renew, password, package), usage provider, staff/customer panels, product card, region/OS curation |
+| `LinodeClient.php` | Thin Linode API v4 client (token, retries on 429, small result arrays, no exceptions) |
+| `LinodeCatalog.php` | Regions, instance types and deployable images from the API |
+| `hooks.php` | Admin-area hook that pre-fills the server form's hostname |
+| `pnlcs.json` | Module manifest (name, version, requires) |
+| `resources/views/*.blade.php` | Admin, client and product panels |
+| `tests/LinodeModuleTest.php` | The PHPUnit suite |
+| `phpunit.xml` | Self-contained test configuration |
+
+The module is a drop-in folder: `modules/Servers/Linode` inside a PNLCS
+install. Nothing in PNLCS core is edited.
+
+---
+
+## 2. Toolchain
+
+The module targets **PHP 8.4** and **PNLCS >= 1.36** (Laravel 13).
+
+The build machine has no PHP on `PATH` and no running Docker daemon, so the
+toolchain is kept inside the session folder (never in the repo):
+
+```
+<session>\files\php\            portable PHP 8.4 (from windows.php.net, SHA-256 verified)
+<session>\files\php\php.ini     curl, fileinfo, mbstring, openssl, pdo_sqlite, sqlite3, zip, intl, gd
+<session>\files\cacert.pem      CA bundle for HTTPS
+<session>\files\composer.phar   Composer
+<session>\files\pnlcs-main\    a disposable copy of the PNLCS core (public GitHub repo)
+```
+
+If a machine already has PHP 8.4 and Composer, use those instead; the commands
+below are the same.
+
+---
+
+## 3. One-time setup for running the suite
+
+The suite runs inside a PNLCS install (it resolves PNLCS classes, models and
+migrations), so:
+
+```powershell
+# a disposable core copy - never a production install
+git clone --depth 1 https://github.com/Panelica/pnlcs.git <session>\files\pnlcs-main
+
+# dependencies
+& <session>\files\php\php.exe <session>\files\composer.phar install --no-interaction --prefer-dist
+```
+
+Then copy the module into it (a fresh copy before every run, so the test
+never runs against a stale module):
+
+```powershell
+Remove-Item <session>\files\pnlcs-main\modules\Servers\Linode -Recurse -Force
+Copy-Item modules\Servers\Linode <session>\files\pnlcs-main\modules\Servers\Linode -Recurse
+```
+
+**SQLite compatibility of the core migrations.** The suite uses an in-memory
+SQLite database. A few PNLCS core migrations contain MySQL-only SQL, so the
+disposable copy is patched (never the repo):
+
+- `2026_04_06_000002_create_dynamic_translations_table.php` - `SHOW INDEX FROM`
+  replaced with `Schema::getIndexes()`.
+- `2026_07_27_120000_normalize_ticket_status_case.php` - `WHERE BINARY status`
+  becomes a plain `WHERE` on SQLite.
+- `2026_10_30_000001/000002_add_tax_rule_id_*.php` - multi-table `UPDATE ...
+  JOIN` rewritten as a correlated subquery on SQLite.
+- `2026_03_31_080001_create_final_whmcs_tables.php` - `SET FOREIGN_KEY_CHECKS`
+  only on non-SQLite drivers.
+
+With a MySQL/MariaDB test database instead, these patches are unnecessary and
+the suite runs unmodified (`APP_ENV=testing` is required - the suite refuses
+to refresh a non-testing database).
+
+---
+
+## 4. Running the suite
+
+```powershell
+cd modules/Servers/Linode
+../../../vendor/bin/phpunit -c phpunit.xml
+```
+
+From outside the module (what the automation uses):
+
+```powershell
+$env:APP_KEY = 'base64:' + <a random 32-byte key>
+cd <session>\files\pnlcs-main
+& <session>\files\php\php.exe vendor\bin\phpunit -c modules\Servers\Linode\phpunit.xml
+```
+
+`phpunit.xml` sets `APP_ENV=testing`, `DB_CONNECTION=sqlite`,
+`DB_DATABASE=:memory:`, array cache/session, sync queue, the array mailer and
+`BCRYPT_ROUNDS=4`, so no real service is touched. A full run takes about
+20-90 seconds.
+
+**Every HTTP call is faked** with `Http::fake()` - no Linode token is needed
+and no request leaves the machine. `Http::preventStrayRequests()` in `setUp()`
+makes an unexpected request fail loudly instead of going out.
+
+---
+
+## 5. What the suite covers
+
+`tests/LinodeModuleTest.php` (89 tests at the time of writing), grouped by
+area:
+
+- **Platform contracts**: module loads, manifest (port 443, token credential,
+  usage provider), metrics declaration, `pnlcs.json` shape.
+- **Provisioning**: create sends the right payload and records the instance;
+  server defaults; label cleaning; idempotency; an ambiguous create is
+  reconciled by tag instead of buying a second server; retryable vs.
+  non-retryable failures.
+- **Lifecycle**: suspend/unsuspend/terminate (404 = gone), password, resize.
+- **Usage**: pagination, specs and transfer, snapshot in bytes, CPU and
+  network in/out from stats, legacy billing columns.
+- **Transfer overage**: exact-rate charges, the $5 threshold, billing at the
+  allowance reset, no double billing, failure keeps the state retryable.
+- **Customer/staff actions**: the button list per status, boot/power,
+  snapshots, restore, reinstall (opaque image tokens, allow-list), rename and
+  domain sync, rDNS set/reset/ownership.
+- **Checkout options**: the product page creates and removes custom fields
+  and configurable options, region and OS restrictions persist.
+- **Panels**: rendered as HTML (never escaped), brand and no provider text,
+  specs only, the `sv-*` layout, section sub-pages, no HTTP while rendering.
+- **Whitelabel and cleanup**: image filtering, tag prefix, overage toggles.
+
+---
+
+## 6. Lint
+
+```powershell
+& <session>\files\php\php.exe -l modules\Servers\Linode\LinodeModule.php
+& <session>\files\php\php.exe -l modules\Servers\Linode\LinodeClient.php
+& <session>\files\php\php.exe -l modules\Servers\Linode\LinodeCatalog.php
+& <session>\files\php\php.exe -l modules\Servers\Linode\hooks.php
+& <session>\files\php\php.exe -l modules\Servers\Linode\tests\LinodeModuleTest.php
+```
+
+`php -l` does not parse Blade; a broken Blade directive shows up as a test
+failure (`ViewException: syntax error`), which is how an inline `@if` glued to
+a word was caught.
+
+---
+
+## 7. Packaging
+
+The dist zip is named after the module version in `pnlcs.json`
+(`linode-server-module-<version>.zip`), so every build stays identifiable and
+a previous release is never overwritten. Read the version first, then build:
+
+```powershell
+$version = (Get-Content modules\Servers\Linode\pnlcs.json | ConvertFrom-Json).version
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$src = 'modules\Servers\Linode'
+$zipPath = "dist\linode-server-module-$version.zip"
+if (Test-Path $zipPath) { Remove-Item $zipPath }
+$zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+Get-ChildItem $src -Recurse -File | Where-Object { $_.FullName -notmatch '\\\.mimosa\\' } | ForEach-Object {
+    $rel = $_.FullName.Substring((Resolve-Path $src).Path.Length + 1).Replace('\', '/')
+    $entry = $zip.CreateEntry("Linode/$rel")
+    $o = $entry.Open(); $i = [System.IO.File]::OpenRead($_.FullName); $i.CopyTo($o); $i.Dispose(); $o.Dispose()
+}
+$zip.Dispose()
+```
+
+Rules: entries are `Linode/<path>` with **forward slashes** (so they extract
+on Linux), and the `.mimosa` hook state is never shipped. Check the manifest
+parses too:
+
+```powershell
+& <session>\files\php\php.exe -r "json_decode(file_get_contents('modules/Servers/Linode/pnlcs.json')); echo json_last_error() === JSON_ERROR_NONE ? 'OK' : 'INVALID';"
+```
+
+Every change to the module ends with: lint, full suite, version bump in
+`pnlcs.json`, and a new `dist/linode-server-module-<version>.zip` (a fresh
+file per version - never edit or overwrite an existing dist zip).
+
+---
+
+## 8. Definition of done for a change
+
+1. `php -l` clean on every changed PHP file.
+2. Full suite green (new behaviour covered by a test that fails without it).
+3. README updated when behaviour or setup changes.
+4. `pnlcs.json` version bumped and valid JSON.
+5. `dist/linode-server-module-<version>.zip` built from the current module folder.
