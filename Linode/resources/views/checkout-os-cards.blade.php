@@ -4,7 +4,7 @@
      in the form (hidden, still enabled) so the posted value and the price
      logic are unchanged. --}}
 <style>
-    .linode-os-original{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+    .linode-os-original{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;clip-path:inset(50%)!important;white-space:nowrap!important;border:0!important}
     .linode-os-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:6px}
     .linode-os-card{display:flex;flex-direction:column;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--border,#e2e8f0);border-radius:12px}
     .linode-os-card[data-active="true"]{border-color:#ef4444;box-shadow:inset 0 0 0 1px #ef4444}
@@ -86,7 +86,6 @@
                 var on = other === key;
                 cards[other].setAttribute('data-active', on ? 'true' : 'false');
                 cards[other].querySelector('.linode-os').setAttribute('aria-pressed', on ? 'true' : 'false');
-                cards[other].querySelector('.linode-os-versions').disabled = ! on;
             });
         }
 
@@ -128,6 +127,7 @@
                 var option = document.createElement('option');
                 option.value = version.value;
                 option.textContent = version.label;
+                option.selected = version.value === select.value;
                 versions.appendChild(option);
             });
 
@@ -135,11 +135,18 @@
             // its card. Either way the hidden core select is updated and its
             // change event fired, so the order price follows.
             function choose() {
+                if (select.value === versions.value && card.dataset.active === 'true') return;
                 activate(key);
                 select.value = versions.value;
                 select.dispatchEvent(new Event('change', { bubbles: true }));
             }
             button.addEventListener('click', choose);
+            // Opening a dropdown also selects its card, even for a single
+            // version or when choosing the already displayed version.
+            versions.addEventListener('pointerdown', function (event) {
+                if (event.button === 0) choose();
+            });
+            versions.addEventListener('click', choose);
             versions.addEventListener('change', choose);
 
             card.appendChild(button);

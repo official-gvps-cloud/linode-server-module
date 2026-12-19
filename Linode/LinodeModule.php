@@ -35,6 +35,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\HtmlString;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Modules\Servers\AbstractServerModule;
 
@@ -109,6 +110,27 @@ final class LinodeModule extends AbstractServerModule implements
      * visible, and the tile labels state the unit.
      */
     private const IO_BLOCKS_PER_MINUTE = 60;
+
+    /**
+     * How long a root password reset waits for the instance to power off
+     * after the module shut it down for the change. Linode applies a root
+     * password reset only while the instance is offline; a running instance
+     * is stopped for the change and started again afterwards.
+     */
+    private const PASSWORD_SHUTDOWN_TIMEOUT = 45;
+
+    private const PASSWORD_POLL_SECONDS = 2;
+
+    /** Account-wide limits for a private IPv4 address allocation. */
+    private const PRIVATE_IPV4_LIMIT = 1;
+
+    /**
+     * Module log actions that change whether an instance runs in rescue
+     * mode. Linode's instance API has no rescue field, so these logs are
+     * the only record of rescue sessions started before the stored flag
+     * existed.
+     */
+    private const RESCUE_STATE_ACTIONS = ['create', 'serverRescue', 'reboot', 'shutdown', 'boot', 'serverPasswordShutdown', 'serverPasswordBoot', 'serverRestore', 'serverRebuild', 'suspend', 'unsuspend', 'terminate'];
 
     public function getModuleName(): string
     {
@@ -474,6 +496,9 @@ final class LinodeModule extends AbstractServerModule implements
             'linode_image' => (string) ($instance['image'] ?? $image),
             'linode_status' => (string) ($instance['status'] ?? 'provisioning'),
             'linode_specs' => $specs,
+            // Whether the plan includes backups; the customer card uses it to
+            // offer snapshots only when they can actually be taken.
+            'linode_backups_enabled' => (bool) ($instance['backups']['enabled'] ?? false),
             // Linode's own timestamp beats the moment the module first saw it.
             'linode_created_at' => (string) ($instance['created'] ?? now()->toIso8601String()),
             'linode_create_pending' => false,
@@ -545,7 +570,7 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         $service->update(['status' => 'suspended', 'suspension_date' => now(), 'suspension_reason' => $reason]);
-        $this->setModuleData($service, ['linode_status' => 'shutting_down']);
+        $this->setModuleData($service, ['linode_status' => 'shutting_down', 'linode_rescue_mode' => false]);
         $this->forgetActivity($id);
 
         return $this->ok($service, 'Instance shut down (suspended).');
@@ -579,7 +604,7 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         $service->update(['status' => 'active', 'suspension_date' => null, 'suspension_reason' => null]);
-        $this->setModuleData($service, ['linode_status' => 'booting']);
+        $this->setModuleData($service, ['linode_status' => 'booting', 'linode_rescue_mode' => false]);
         $this->forgetActivity($id);
 
         return $this->ok($service, 'Instance booted (unsuspended).');
@@ -681,21 +706,138 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         $migration = (string) $server->setting('migration_type', 'cold');
+        $api = $this->client($server);
+        $live = $api->get("linode/instances/{$id}");
+        $currentType = trim((string) ($live['data']['type'] ?? ''));
+        $recordedType = trim((string) ($this->getModuleData($service)['linode_type'] ?? ''));
 
-        $result = $this->client($server)->post("linode/instances/{$id}/resize", [
-            'type' => $type,
-            'migration_type' => $migration === 'warm' ? 'warm' : 'cold',
-            'allow_auto_disk_resize' => true,
-        ]);
-        $this->logModule($service, 'changePackage', ['type' => $type], $result);
-        if (! $result['ok']) {
-            return $this->fail('Resize failed: '.$result['error'], $this->errorCodeFor($result), $this->isRetryableStatus($result['status']), $result['retry_after'] ?? null);
+        // The upgrade page on the same product calls changePackage() for a
+        // configurable-option change too: the instance type is unchanged, so
+        // only the add-ons the customer bought are applied. Resizing is only
+        // sent when the type actually changes (Linode refuses a resize to a
+        // plan whose disk is smaller than what the instance already uses, so
+        // a no-op resize could block a backups-only change).
+        $needsResize = $type !== ($currentType !== '' ? $currentType : $recordedType);
+
+        $notes = [];
+        $moduleData = [];
+
+        if ($needsResize) {
+            $result = $api->post("linode/instances/{$id}/resize", [
+                'type' => $type,
+                'migration_type' => $migration === 'warm' ? 'warm' : 'cold',
+                'allow_auto_disk_resize' => true,
+            ]);
+            $this->logModule($service, 'changePackage', ['type' => $type], $result);
+            if (! $result['ok']) {
+                return $this->fail('Resize failed: '.$result['error'], $this->errorCodeFor($result), $this->isRetryableStatus($result['status']), $result['retry_after'] ?? null);
+            }
+
+            $moduleData['linode_type'] = $type;
+            $notes[] = 'Instance resize started.';
         }
 
-        $this->setModuleData($service, ['linode_type' => $type]);
-        $this->forgetActivity($id);
+        // Backups and private IPv4 are sold as configurable options. When
+        // they change, the instance has to follow. The service's current
+        // choices are read after core has written the new selection for an
+        // option upgrade, and from the product being moved to for a plan
+        // change (the service is still on the old product while the module
+        // runs).
+        $options = $this->serviceOptions($service);
+        $wantsBackups = $this->optionBool($options, 'linode_backups', $this->optionBool($cfg, 'linode_backups', false));
+        $wantsPrivateIp = $this->optionBool($options, 'linode_private_ip', $this->optionBool($cfg, 'linode_private_ip', false));
 
-        return $this->ok($service, 'Instance resize started.');
+        $backupsKnown = is_array($live['data']['backups'] ?? null) ? ($live['data']['backups']['enabled'] ?? null) : null;
+        $backupsOn = is_bool($backupsKnown)
+            ? $backupsKnown
+            : (bool) ($this->getModuleData($service)['linode_backups_enabled'] ?? false);
+
+        if ($wantsBackups && ! $backupsOn) {
+            $enable = $api->post("linode/instances/{$id}/backups/enable");
+            $this->logModule($service, 'changePackage', ['backups_enabled' => true], $enable);
+            if (! $enable['ok']) {
+                return $this->fail(
+                    ($notes !== [] ? implode(' ', $notes).' ' : '').'Backups could not be enabled: '.$enable['error'],
+                    $this->errorCodeFor($enable),
+                    $this->isRetryableStatus($enable['status']),
+                    $enable['retry_after'] ?? null,
+                );
+            }
+            $moduleData['linode_backups_enabled'] = true;
+            $notes[] = 'Backups enabled.';
+        } elseif (! $wantsBackups && $backupsOn) {
+            // The customer gave up the backups option: stop the provider
+            // billing for it as well. Linode deletes every backup on file.
+            $cancel = $api->post("linode/instances/{$id}/backups/cancel");
+            $this->logModule($service, 'changePackage', ['backups_enabled' => false], $cancel);
+            if (! $cancel['ok']) {
+                return $this->fail(
+                    ($notes !== [] ? implode(' ', $notes).' ' : '').'Backups could not be turned off: '.$cancel['error'],
+                    $this->errorCodeFor($cancel),
+                    $this->isRetryableStatus($cancel['status']),
+                    $cancel['retry_after'] ?? null,
+                );
+            }
+            $moduleData['linode_backups_enabled'] = false;
+            $notes[] = 'Backups turned off.';
+        }
+
+        $privateAddress = trim((string) ($this->getModuleData($service)['linode_private_ipv4'] ?? ''));
+        if ($wantsPrivateIp) {
+            if ($privateAddress === '') {
+                $ips = $this->fetchInstanceIps($api, $id);
+                if ($ips['ok']) {
+                    $existing = collect($ips['ips'])->first(fn ($ip) => $ip['type'] === 'ipv4' && ! $ip['public']);
+                    if (is_array($existing)) {
+                        $privateAddress = (string) $existing['address'];
+                        $this->storeInstanceIps($service, $ips['ips']);
+                    }
+                }
+            }
+
+            if ($privateAddress === '') {
+                $allocate = $api->post("linode/instances/{$id}/ips", ['type' => 'ipv4', 'public' => false]);
+                $this->logModule($service, 'changePackage', ['private_ipv4' => true], $allocate);
+                if (! $allocate['ok']) {
+                    return $this->fail(
+                        ($notes !== [] ? implode(' ', $notes).' ' : '').'The private IPv4 address could not be added: '.$allocate['error'],
+                        $this->errorCodeFor($allocate),
+                        $this->isRetryableStatus($allocate['status']),
+                        $allocate['retry_after'] ?? null,
+                    );
+                }
+                $moduleData['linode_private_ipv4'] = (string) ($allocate['data']['address'] ?? '');
+                $notes[] = 'Private IPv4 address added.';
+            }
+        } elseif (! $wantsPrivateIp && $privateAddress !== '') {
+            $remove = $api->call('DELETE', "linode/instances/{$id}/ips/{$privateAddress}");
+            $this->logModule($service, 'changePackage', ['private_ipv4' => false], $remove);
+            if (! $remove['ok']) {
+                return $this->fail(
+                    ($notes !== [] ? implode(' ', $notes).' ' : '').'The private IPv4 address could not be released: '.$remove['error'],
+                    $this->errorCodeFor($remove),
+                    $this->isRetryableStatus($remove['status']),
+                    $remove['retry_after'] ?? null,
+                );
+            }
+            $moduleData['linode_private_ipv4'] = '';
+            if (isset($moduleData['linode_ips']) === false) {
+                $stored = $this->getModuleData($service)['linode_ips'] ?? null;
+                if (is_array($stored)) {
+                    $this->storeInstanceIps($service, array_values(array_filter($stored, fn ($ip) => (string) ($ip['address'] ?? '') !== $privateAddress)));
+                }
+            }
+            $notes[] = 'Private IPv4 address released.';
+        }
+
+        if ($moduleData !== []) {
+            $this->setModuleData($service, $moduleData);
+        }
+        if ($needsResize || $notes !== []) {
+            $this->forgetActivity($id);
+        }
+
+        return $this->ok($service, $notes !== [] ? implode(' ', $notes) : 'Nothing on the server needed changing.');
     }
 
     /**
@@ -757,6 +899,7 @@ final class LinodeModule extends AbstractServerModule implements
 
             $this->recentActivity($service, $server, true);
             $this->backupsInfo($service, $server, true);
+            $this->statsInfo($service, $server, true);
 
             // This month's transfer, for the bandwidth columns: quota in GB,
             // usage in bytes on Linode's side, MB in the services table.
@@ -1003,6 +1146,11 @@ final class LinodeModule extends AbstractServerModule implements
             $this->recentActivity($service, $server, true);
             $this->backupsInfo($service, $server, true);
 
+            $statsId = $this->instanceId($service);
+            if ($statsId !== null && $stats['ok']) {
+                Cache::put('linode_stats_'.$statsId, $this->parseStats((array) $stats['data']), now()->addHours(2));
+            }
+
             $catalogKey = 'linode_poll_catalog_'.$server->id;
             if (! Cache::has($catalogKey)) {
                 $this->warmCardCatalog($server);
@@ -1119,6 +1267,28 @@ final class LinodeModule extends AbstractServerModule implements
         return $buttons;
     }
 
+    /**
+     * What giving up the service's add-ons on a plan change would lose for
+     * good, shown by PNLCS's upgrade page above the plan options.
+     *
+     * @return list<string>
+     */
+    public function optionRemovalWarnings(Service $service): array
+    {
+        $data = $this->getModuleData($service);
+        $warnings = [];
+
+        if (! empty($data['linode_backups_enabled'])) {
+            $warnings[] = 'If the new plan or options do not include Backups, backups are turned off and all existing backups and snapshots on this server are deleted. This cannot be undone.';
+        }
+
+        if (trim((string) ($data['linode_private_ipv4'] ?? '')) !== '') {
+            $warnings[] = 'If the new plan or options do not include a Private IPv4 address, that address is released from this server and cannot be recovered.';
+        }
+
+        return $warnings;
+    }
+
     public function adminServiceFields(Service $service): array
     {
         return [];
@@ -1169,6 +1339,26 @@ final class LinodeModule extends AbstractServerModule implements
             $images = [$currentImageToken => $this->imageLabel($currentImage, $catalog['all_images'] ?? [])] + $images;
         }
 
+        // The exact transfer allowance and usage in bytes: the stored usage
+        // poll row is authoritative (the same number the live usage endpoint
+        // returns), so the panel and the core tile never round differently.
+        // Older services without stored rows fall back to the legacy MB
+        // columns, exactly as before.
+        $bandwidthRow = $service->usageMetricRows()->where('metric_key', 'bandwidth')->first();
+        $bandwidth = null;
+        if ($bandwidthRow !== null && $bandwidthRow->used !== null) {
+            $bandwidth = [
+                'used' => (int) $bandwidthRow->used,
+                'limit' => $bandwidthRow->limit !== null ? (int) $bandwidthRow->limit : null,
+            ];
+        }
+
+        $options = $this->serviceOptions($service);
+        $addons = [
+            'backups' => $this->optionBool($options, 'linode_backups', false),
+            'private_ipv4' => $this->optionBool($options, 'linode_private_ip', false),
+        ];
+
         return $this->panel('client-panel.blade.php', $service, [
             'regions' => $catalog['regions'],
             'images' => $images,
@@ -1176,6 +1366,9 @@ final class LinodeModule extends AbstractServerModule implements
             'currentImageToken' => $currentImageToken,
             'activity' => $service->server !== null ? $this->recentActivity($service, $service->server) : [],
             'snapshotInfo' => $service->server !== null ? $this->backupsInfo($service, $service->server) : [],
+            'stats' => $service->server !== null ? $this->statsInfo($service, $service->server) : [],
+            'bandwidth' => $bandwidth,
+            'addons' => $addons,
         ]);
     }
 
@@ -1213,6 +1406,65 @@ final class LinodeModule extends AbstractServerModule implements
     public function serverReboot(Service $service): array
     {
         return $this->power($service, 'reboot', 'Instance reboot started.');
+    }
+
+    /**
+     * Boot the instance into the recovery environment. Linode calls this
+     * rescue mode: the instance starts from a small recovery image with the
+     * disks attached, so the customer can repair a broken system over SSH
+     * with the root password. A normal reboot leaves it again.
+     */
+    public function serverRescue(Service $service): array
+    {
+        $server = $this->getServer($service);
+        $id = $this->instanceId($service);
+        if (! $server || $id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $api = $this->client($server);
+
+        $live = $api->get("linode/instances/{$id}");
+        if (! $live['ok']) {
+            return $this->fail('Could not read the server status: '.$live['error'], $this->errorCodeFor($live), $this->isRetryableStatus($live['status']), $live['retry_after'] ?? null);
+        }
+
+        $status = strtolower((string) ($live['data']['status'] ?? ''));
+        if ($status !== '' && $status !== 'running' && ! in_array($status, self::OFFLINE_STATUSES, true)) {
+            return $this->fail('The server is busy ('.$this->neutralWord($status).'). Wait for the current action to finish and try again.', 'INSTANCE_BUSY', false);
+        }
+
+        $disks = $api->all("linode/instances/{$id}/disks");
+        if (! $disks['ok']) {
+            return $this->fail('Could not read the server disks: '.$disks['error'], 'API_ERROR', true);
+        }
+
+        // Rescue attaches the disks in order as sda, sdb, ... (up to seven).
+        $devices = [];
+        foreach (array_slice((array) $disks['data'], 0, 7) as $index => $disk) {
+            $diskId = (int) ($disk['id'] ?? 0);
+            if ($diskId <= 0) {
+                continue;
+            }
+            $slot = 'sd'.chr(ord('a') + $index);
+            $devices[$slot] = ['disk_id' => $diskId, 'volume_id' => null];
+        }
+
+        if ($devices === []) {
+            return $this->fail('This server has no disk that can be attached in rescue mode.', 'NO_DISK', false);
+        }
+
+        $result = $api->post("linode/instances/{$id}/rescue", ['devices' => $devices]);
+        $this->logModule($service, 'serverRescue', ['devices' => array_keys($devices)], $result);
+        if (! $result['ok']) {
+            return $this->fail('Could not start rescue mode: '.$result['error'], $this->errorCodeFor($result), $this->isRetryableStatus($result['status']), $result['retry_after'] ?? null);
+        }
+
+        $this->setModuleData($service, ['linode_status' => 'booting', 'linode_rescue_mode' => true]);
+        $this->forgetActivity($id);
+        $this->sendRescueEmail($service);
+
+        return $this->ok($service, 'The server is rebooting into rescue mode. Reboot normally from this page or Settings to return to your installed system; the web console and normal SSH login are unavailable while rescue mode is active.');
     }
 
     /**
@@ -1281,9 +1533,10 @@ final class LinodeModule extends AbstractServerModule implements
             $this->storeInstanceIps($service, $ips['ips']);
         }
 
-        // Refresh also renews what the card reads: activity and snapshot.
+        // Refresh also renews what the card reads: activity, snapshot, graphs.
         $this->recentActivity($service, $server, true);
         $this->backupsInfo($service, $server, true);
+        $this->statsInfo($service, $server, true);
         $this->warmCardCatalog($server);
 
         // The staff usage card reads stored rows, not the live snapshot, so
@@ -1361,12 +1614,102 @@ final class LinodeModule extends AbstractServerModule implements
             return $this->fail('Use at least 10 characters with letters and numbers.', 'WEAK_PASSWORD', false);
         }
 
-        $status = $this->instanceStatus($this->client($server), $id);
-        if ($status !== null && ! in_array($status, self::OFFLINE_STATUSES, true)) {
-            return $this->fail('Shut the instance down first: a root password reset is applied only while the instance is powered off.', 'INSTANCE_RUNNING', false);
+        $api = $this->client($server);
+        $live = $api->get("linode/instances/{$id}");
+        if (! $live['ok']) {
+            return $this->fail('Could not read the server status: '.$live['error'], $this->errorCodeFor($live), $this->isRetryableStatus($live['status']), $live['retry_after'] ?? null);
         }
 
-        return $this->changePassword($service, $password);
+        $status = strtolower((string) ($live['data']['status'] ?? ''));
+        $offline = in_array($status, ['offline', 'stopped'], true);
+
+        // Linode only applies a root password reset while the instance is
+        // powered off. The customer should not have to juggle a shutdown and
+        // a second submit: a running instance is shut down for the change,
+        // the reset is relayed once it is offline, and the instance is booted
+        // again afterwards unless the customer asked to leave it off.
+        if (! $offline && $status !== 'running') {
+            if ($status === '') {
+                return $this->fail('The server status is not known yet. Refresh the status and try again.', 'INSTANCE_STATUS_UNKNOWN', false);
+            }
+
+            return $this->fail('The server is busy ('.$this->neutralWord($status).'). Wait for the current action to finish and try again.', 'INSTANCE_BUSY', false);
+        }
+
+        $wasRunning = ! $offline;
+        $rebootAfter = request()->has('reboot_after') ? request()->boolean('reboot_after') : true;
+
+        if ($wasRunning) {
+            $shutdown = $api->post("linode/instances/{$id}/shutdown");
+            $this->logModule($service, 'serverPasswordShutdown', [], $shutdown);
+            if (! $shutdown['ok']) {
+                return $this->fail('The server could not be shut down for the password change: '.$shutdown['error'], $this->errorCodeFor($shutdown), $this->isRetryableStatus($shutdown['status']), $shutdown['retry_after'] ?? null);
+            }
+
+            $this->setModuleData($service, ['linode_status' => 'shutting_down']);
+            $this->forgetActivity($id);
+
+            $waited = 0;
+            $becameOffline = false;
+            while ($waited < self::PASSWORD_SHUTDOWN_TIMEOUT) {
+                Sleep::for(self::PASSWORD_POLL_SECONDS)->seconds();
+                $waited += self::PASSWORD_POLL_SECONDS;
+
+                $check = $api->get("linode/instances/{$id}");
+                if (! $check['ok']) {
+                    continue;
+                }
+
+                $next = strtolower((string) ($check['data']['status'] ?? ''));
+                // shutting_down is still a transition: wait for the instance
+                // to actually report offline/stopped before changing the
+                // password, or the provider refuses the reset.
+                if ($next === 'offline' || $next === 'stopped') {
+                    $becameOffline = true;
+                    break;
+                }
+            }
+
+            if (! $becameOffline) {
+                return $this->fail('The server is still shutting down. Wait a moment, then submit the new password again.', 'INSTANCE_STOPPING', true);
+            }
+
+            $this->setModuleData($service, ['linode_status' => 'offline']);
+        }
+
+        $result = $this->changePassword($service, $password);
+
+        // Put a previously running server back online even if the reset was
+        // refused, so a failed password change never leaves it powered off.
+        if ($wasRunning && $rebootAfter) {
+            $boot = $api->post("linode/instances/{$id}/boot");
+            $this->logModule($service, 'serverPasswordBoot', [], $boot);
+
+            if ($boot['ok']) {
+                $this->setModuleData($service, ['linode_status' => 'booting', 'linode_rescue_mode' => false]);
+                $this->forgetActivity($id);
+            } else {
+                $this->setModuleData($service, ['linode_status' => 'offline', 'linode_rescue_mode' => false]);
+
+                if ($result['success']) {
+                    return $this->ok($service, 'Root password changed. The server could not be started automatically ('.$boot['error'].') - boot it from the panel.');
+                }
+
+                return $result;
+            }
+        }
+
+        if (! $result['success']) {
+            return $result;
+        }
+
+        if ($wasRunning) {
+            return $this->ok($service, $rebootAfter
+                ? 'Root password changed. The server was restarted and is coming back online.'
+                : 'Root password changed. The server remains powered off.');
+        }
+
+        return $this->ok($service, 'Root password changed.');
     }
 
     /**
@@ -1428,7 +1771,7 @@ final class LinodeModule extends AbstractServerModule implements
             return $this->fail('Restore failed: '.$result['error'], $this->errorCodeFor($result), $this->isRetryableStatus($result['status']), $result['retry_after'] ?? null);
         }
 
-        $this->setModuleData($service, ['linode_status' => 'rebooting']);
+        $this->setModuleData($service, ['linode_status' => 'rebooting', 'linode_rescue_mode' => false]);
         $this->forgetActivity($id);
 
         return $this->ok($service, 'Backup from '.($available[$requested] ?: 'the selected date').' is being restored. The server reboots when it finishes.');
@@ -1512,7 +1855,7 @@ final class LinodeModule extends AbstractServerModule implements
 
         $service->password = $password;
         $service->save();
-        $this->setModuleData($service, ['linode_status' => 'rebuilding', 'linode_image' => $image]);
+        $this->setModuleData($service, ['linode_status' => 'rebuilding', 'linode_image' => $image, 'linode_rescue_mode' => false]);
         $this->forgetActivity($id);
 
         $this->sendRebuildEmail($service, $image, $password);
@@ -1691,6 +2034,16 @@ final class LinodeModule extends AbstractServerModule implements
 
         $errors = [];
 
+        $inbound = trim((string) ($input['linode_inbound_gbps'] ?? ''));
+        if ($inbound !== '' && (
+            ! is_numeric($inbound)
+            || (float) $inbound < 0.001
+            || (float) $inbound > 999999999
+            || preg_match('/^\d+(?:\.\d{1,3})?$/', $inbound) !== 1
+        )) {
+            $errors['linode_inbound_gbps'] = 'Enter a positive inbound speed in Gbps or leave it blank.';
+        }
+
         $region = trim((string) ($input['linode_region'] ?? ''));
         if ($region !== '' && ! preg_match('/^[a-z0-9][a-z0-9-]{1,31}$/', $region)) {
             $errors['linode_region'] = 'The region id looks invalid (example: us-east).';
@@ -1727,6 +2080,15 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         $config = $this->productConfigValues($product);
+
+        if (array_key_exists('linode_inbound_gbps', $input)) {
+            unset($config['linode_inbound_mbps']);
+            unset($config['linode_inbound_gbps']);
+            $inbound = trim((string) $input['linode_inbound_gbps']);
+            if ($inbound !== '' && is_numeric($inbound) && (float) $inbound > 0) {
+                $config['linode_inbound_gbps'] = (float) $inbound;
+            }
+        }
 
         foreach (['linode_region', 'linode_type', 'linode_image', 'linode_firewall_id', 'linode_swap_size'] as $key) {
             $value = trim((string) ($input[$key] ?? ''));
@@ -2098,6 +2460,8 @@ final class LinodeModule extends AbstractServerModule implements
             return null;
         }
 
+        $data['linode_rescue_mode'] = $this->rescueMode($service, $data);
+
         return new HtmlString(view()->file(__DIR__.'/resources/views/'.$view, array_merge([
             'service' => $service,
             'data' => $data,
@@ -2365,7 +2729,7 @@ final class LinodeModule extends AbstractServerModule implements
         // activity page must not show the hour-old list.
         $this->forgetActivity($id);
 
-        $this->setModuleData($service, ['linode_status' => $action === 'boot' ? 'booting' : ($action === 'reboot' ? 'rebooting' : 'shutting_down')]);
+        $this->setModuleData($service, ['linode_status' => $action === 'boot' ? 'booting' : ($action === 'reboot' ? 'rebooting' : 'shutting_down'), 'linode_rescue_mode' => false]);
 
         return $this->ok($service, $successMessage);
     }
@@ -2405,9 +2769,18 @@ final class LinodeModule extends AbstractServerModule implements
      */
     private function clientActionSpecs(Service $service): array
     {
-        $status = (string) ($this->getModuleData($service)['linode_status'] ?? '');
+        $data = $this->getModuleData($service);
+        $status = (string) ($data['linode_status'] ?? '');
         $busy = $status === '' || in_array($status, self::BUSY_STATUSES, true);
         $offline = in_array($status, self::OFFLINE_STATUSES, true);
+        $rescue = $this->rescueMode($service, $data);
+
+        // Backups are a paid option: snapshots and restores are only offered
+        // when the recorded instance answer says backups are enabled. An
+        // older record without the key keeps the previous behaviour (the API
+        // check in serverSnapshot still refuses a disabled instance).
+        $backupsKnown = array_key_exists('linode_backups_enabled', $data);
+        $backupsOn = ! $backupsKnown || (bool) $data['linode_backups_enabled'];
 
         $specs = [];
 
@@ -2417,25 +2790,72 @@ final class LinodeModule extends AbstractServerModule implements
 
         if (! $busy) {
             if ($offline) {
-                $specs['serverBoot'] = ['label' => 'Boot instance', 'confirm' => 'Boot this instance now?'];
+                $specs['serverBoot'] = ['label' => $rescue ? 'Boot to normal system' : 'Boot instance', 'confirm' => $rescue ? 'Boot this server back into its installed system? Rescue mode will end.' : 'Boot this instance now?'];
             } else {
-                $specs['serverReboot'] = ['label' => 'Reboot', 'confirm' => 'Reboot this instance now?'];
+                $specs['serverReboot'] = $rescue
+                    ? ['label' => 'Reboot to normal system', 'confirm' => 'Reboot this server back into its installed system? Rescue mode will end.']
+                    : ['label' => 'Reboot', 'confirm' => 'Reboot this instance now?'];
                 $specs['serverShutdown'] = ['label' => 'Shut down', 'style' => 'danger', 'confirm' => 'Shut this instance down? You can boot it again from this page.'];
             }
 
-            $specs['serverSnapshot'] = ['label' => 'Take snapshot', 'confirm' => 'Take a backup snapshot now? It replaces the previous snapshot.'];
-            $specs['serverRestore'] = ['label' => 'Restore latest snapshot', 'style' => 'danger', 'typed' => true];
+            if (! $rescue) {
+                $specs['serverRescue'] = ['label' => 'Boot into rescue mode', 'style' => 'danger', 'confirm' => 'Boot this server into rescue mode? It restarts into a recovery environment; reboot normally to return to your installed system.'];
+            }
+
+            if ($backupsOn) {
+                $specs['serverSnapshot'] = ['label' => 'Take snapshot', 'confirm' => 'Take a backup snapshot now? It replaces the previous snapshot.'];
+                $specs['serverRestore'] = ['label' => 'Restore latest snapshot', 'style' => 'danger', 'typed' => true];
+            }
+
             $specs['serverRebuild'] = ['label' => 'Reinstall', 'style' => 'danger', 'typed' => true];
         }
 
         $specs['serverRename'] = ['label' => 'Change hostname', 'form' => true];
         $specs['serverRdns'] = ['label' => 'Reverse DNS', 'form' => true];
 
-        if ($offline) {
-            $specs['serverPassword'] = ['label' => 'Reset root password', 'form' => true];
-        }
+        // Always offered: a running instance is shut down and started again
+        // around the reset, so the customer is not forced to power it off
+        // and hunt for the form again.
+        $specs['serverPassword'] = ['label' => 'Reset root password', 'form' => true];
 
         return $specs;
+    }
+
+    /**
+     * Whether the instance is running in rescue mode. Linode's instance API
+     * never reports rescue state, so the module stores it whenever a rescue
+     * starts or a normal power action clears it. A rescue boot started before
+     * that flag existed has no key yet; the module log still shows whether
+     * rescue was the last action that changed the instance's boot state, and
+     * the flag is recorded from it the first time the service is read.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function rescueMode(Service $service, array $data): bool
+    {
+        if (array_key_exists('linode_rescue_mode', $data)) {
+            return ! empty($data['linode_rescue_mode']);
+        }
+
+        $rescue = $this->rescueIsLastStateAction($service);
+        $this->setModuleData($service, ['linode_rescue_mode' => $rescue]);
+
+        return $rescue;
+    }
+
+    private function rescueIsLastStateAction(Service $service): bool
+    {
+        try {
+            $action = ModuleLog::where('module', $this->getModuleName())
+                ->where('service_id', $service->id)
+                ->whereIn('action', self::RESCUE_STATE_ACTIONS)
+                ->orderByDesc('id')
+                ->value('action');
+        } catch (\Throwable $e) {
+            return false;
+        }
+
+        return $action === 'serverRescue';
     }
 
     /**
@@ -2461,11 +2881,21 @@ final class LinodeModule extends AbstractServerModule implements
             'linode_specs' => $specs,
         ];
 
+        if (in_array(strtolower((string) ($instance['status'] ?? '')), self::OFFLINE_STATUSES, true)) {
+            $data['linode_rescue_mode'] = false;
+        }
+
         foreach (['region' => 'linode_region', 'type' => 'linode_type', 'image' => 'linode_image', 'created' => 'linode_created_at'] as $key => $field) {
             $value = (string) ($instance[$key] ?? '');
             if ($value !== '') {
                 $data[$field] = $value;
             }
+        }
+
+        // Present on every instance response; only overwritten when the API
+        // actually reports it, so a partial response never hides backups.
+        if (is_array($instance['backups'] ?? null) && array_key_exists('enabled', $instance['backups'])) {
+            $data['linode_backups_enabled'] = (bool) $instance['backups']['enabled'];
         }
 
         $this->setModuleData($service, $data);
@@ -2647,6 +3077,117 @@ final class LinodeModule extends AbstractServerModule implements
     {
         Cache::forget('linode_events_'.$id);
         Cache::forget('linode_backups_'.$id);
+        Cache::forget('linode_stats_'.$id);
+    }
+
+    /**
+     * The 24-hour CPU, network and disk activity series for the overview
+     * graphs. Read from the cache only on page views (like activity and
+     * backups); the hourly poll and the customer's refresh warm it.
+     *
+     * @return array{cpu: list<float>, net_in: list<float>, net_out: list<float>, io: list<float>, points: int}
+     */
+    private function statsInfo(Service $service, Server $server, bool $refresh = false): array
+    {
+        $empty = ['cpu' => [], 'net_in' => [], 'net_out' => [], 'io' => [], 'points' => 0];
+
+        $id = $this->instanceId($service);
+        if ($id === null) {
+            return $empty;
+        }
+
+        $key = 'linode_stats_'.$id;
+        if (! $refresh) {
+            $cached = Cache::get($key, $empty);
+
+            return is_array($cached) ? $cached + $empty : $empty;
+        }
+
+        Cache::forget($key);
+
+        $info = Cache::remember($key, now()->addHours(2), function () use ($server, $id) {
+            $result = $this->client($server, 10)->get("linode/instances/{$id}/stats");
+            if (! $result['ok']) {
+                return ['cpu' => [], 'net_in' => [], 'net_out' => [], 'io' => [], 'points' => 0];
+            }
+
+            return $this->parseStats((array) $result['data']);
+        });
+
+        return is_array($info) ? $info + $empty : $empty;
+    }
+
+    /**
+     * Turn a stats response body into the thinned series the overview graphs
+     * draw. Network values are summed across IPv4/IPv6 and reported in Mbit/s.
+     *
+     * @param  array<string, mixed>  $body
+     * @return array{cpu: list<float>, net_in: list<float>, net_out: list<float>, io: list<float>, points: int}
+     */
+    private function parseStats(array $body): array
+    {
+        $empty = ['cpu' => [], 'net_in' => [], 'net_out' => [], 'io' => [], 'points' => 0];
+        $series = is_array($body['data'] ?? null) ? $body['data'] : $body;
+        if ($series === []) {
+            return $empty;
+        }
+
+        $extract = function ($raw) {
+            $points = [];
+            foreach ((array) $raw as $point) {
+                if (! is_array($point)) {
+                    continue;
+                }
+                if (isset($point[0]) && is_array($point[0])) {
+                    $point = end($point);
+                }
+                if (is_array($point) && isset($point[1]) && is_numeric($point[1])) {
+                    $points[] = max(0.0, (float) $point[1]);
+                } else {
+                    $points[] = 0.0;
+                }
+            }
+
+            // The API returns a point every couple of minutes; thin to a
+            // readable sparkline (about 60 samples) without losing shape.
+            $count = count($points);
+            if ($count > 60) {
+                $step = (int) ceil($count / 60);
+                $out = [];
+                for ($i = 0; $i < $count; $i += $step) {
+                    $slice = array_slice($points, $i, $step);
+                    $out[] = count($slice) > 0 ? max($slice) : 0.0;
+                }
+
+                return $out;
+            }
+
+            return $points;
+        };
+
+        $sum = function (array $a, array $b): array {
+            $n = max(count($a), count($b));
+            $out = [];
+            for ($i = 0; $i < $n; $i++) {
+                $out[] = (float) ($a[$i] ?? 0) + (float) ($b[$i] ?? 0);
+            }
+
+            return $out;
+        };
+
+        $cpu = $extract($series['cpu'] ?? []);
+        $in = $sum($extract($series['netv4']['in'] ?? []), $extract($series['netv6']['in'] ?? []));
+        $out = $sum($extract($series['netv4']['out'] ?? []), $extract($series['netv6']['out'] ?? []));
+
+        return [
+            'cpu' => array_map(fn ($v) => round($v, 1), $cpu),
+            // bits/s -> Mbit/s
+            'net_in' => array_map(fn ($v) => round($v / 1_000_000, 2), $in),
+            'net_out' => array_map(fn ($v) => round($v / 1_000_000, 2), $out),
+            // blocks/s
+            'io' => array_map(fn ($v) => round($v, 1), $extract($series['io']['io'] ?? [])),
+            'points' => count($cpu),
+        ];
     }
 
     /**
@@ -3351,6 +3892,47 @@ final class LinodeModule extends AbstractServerModule implements
             });
         } catch (\Throwable $e) {
             Log::warning('Linode reinstall email could not be sent: '.$e->getMessage());
+        }
+    }
+
+    /**
+     * Tell the client how to leave rescue mode: a normal reboot returns to
+     * their installed system, while normal SSH/console access stays
+     * unavailable in the recovery environment.
+     */
+    private function sendRescueEmail(Service $service): void
+    {
+        try {
+            $email = $service->client?->email;
+            if (! $email) {
+                return;
+            }
+
+            $data = $this->getModuleData($service);
+            $brand = $this->brandName($service->server);
+            $hostname = trim((string) ($data['linode_label'] ?? ''));
+            $server = $service->domain ?: ($hostname !== '' ? $hostname : '#'.$service->id);
+            $manage = route('client.services.show', $service).'?vps_section=settings#vps-tabs';
+
+            $lines = [
+                'Your '.$brand.' server is now running in rescue mode.',
+                '',
+                'Server:    '.$server,
+                '',
+                'Rescue mode boots a recovery environment instead of your installed system. The web console and normal SSH login to your installed system are unavailable while rescue mode is active. You can still connect to the rescue environment from your computer with an SSH client such as Termius (https://termius.com/) or PuTTY, using root and your root password. Your disks and data stay attached.',
+                '',
+                'To return to your installed system:',
+                '1. Open your service page: '.$manage,
+                '2. Choose "Reboot to normal system" (it is also the button in the rescue banner on your service page).',
+                '',
+                'A normal reboot leaves rescue mode and starts your installed system again.',
+            ];
+
+            Mail::raw(implode("\n", $lines), function ($mail) use ($email, $service, $brand) {
+                $mail->to($email)->subject('Your '.$brand.' server is in rescue mode — '.($service->domain ?: '#'.$service->id));
+            });
+        } catch (\Throwable $e) {
+            Log::warning('Linode rescue email could not be sent: '.$e->getMessage());
         }
     }
 

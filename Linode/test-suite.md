@@ -13,9 +13,10 @@ change to the module, not an aspirational process.
 | `LinodeModule.php` | The PNLCS server module: lifecycle (create, suspend, unsuspend, terminate, renew, password, package), usage provider, staff/customer panels, product card, region/OS curation |
 | `LinodeClient.php` | Thin Linode API v4 client (token, retries on 429, small result arrays, no exceptions) |
 | `LinodeCatalog.php` | Regions, instance types and deployable images from the API |
-| `hooks.php` | Admin-area hook that pre-fills the server form's hostname |
+| `StorePlans.php` | Cached public plan limits and option labels for store cards |
+| `hooks.php` | Admin hostname default and Linode product checkout enhancements |
 | `pnlcs.json` | Module manifest (name, version, requires) |
-| `resources/views/*.blade.php` | Admin, client and product panels |
+| `resources/views/*.blade.php` | Admin, client and product panels, checkout OS cards, wizard and the interactive region map (`checkout-region-map*.{blade.php,svg}`) |
 | `tests/LinodeModuleTest.php` | The PHPUnit suite |
 | `phpunit.xml` | Self-contained test configuration |
 
@@ -28,8 +29,15 @@ install. Nothing in PNLCS core is edited.
 
 The module targets **PHP 8.4** and **PNLCS >= 1.36** (Laravel 13).
 
-The build machine has no PHP on `PATH` and no running Docker daemon, so the
-toolchain is kept inside the session folder (never in the repo):
+For the existing **PNLCS 1.38.0** Windows development install, use PHP Studio
+8.4 and a disposable MariaDB test database. Follow the local `AGENTS.md` if
+available. Skip the disposable install setup below. Core migrations use
+`SHOW INDEX`; the default SQLite configuration fails on this release.
+`RefreshDatabase` clears tables, so verify the test database and port and
+ensure Laravel configuration is uncached before starting PHPUnit.
+
+For a separate disposable build without PHP on `PATH`, an example portable
+toolchain layout is:
 
 ```
 <session>\files\php\            portable PHP 8.4 (from windows.php.net, SHA-256 verified)
@@ -112,7 +120,7 @@ makes an unexpected request fail loudly instead of going out.
 
 ## 5. What the suite covers
 
-`tests/LinodeModuleTest.php` (89 tests at the time of writing), grouped by
+`tests/LinodeModuleTest.php` (157 tests at the time of writing), grouped by
 area:
 
 - **Platform contracts**: module loads, manifest (port 443, token credential,
@@ -130,7 +138,10 @@ area:
   snapshots, restore, reinstall (opaque image tokens, allow-list), rename and
   domain sync, rDNS set/reset/ownership.
 - **Checkout options**: the product page creates and removes custom fields
-  and configurable options, region and OS restrictions persist.
+  and configurable options, region and OS restrictions persist. The client
+  hook renders the wizard only for Linode products. In the browser, check
+  Configure → Details → Review, Back, required fields, OS pricing and the
+  final cart line. Stop before placing any order.
 - **Panels**: rendered as HTML (never escaped), brand and no provider text,
   specs only, the `sv-*` layout, section sub-pages, no HTTP while rendering.
 - **Whitelabel and cleanup**: image filtering, tag prefix, overage toggles.
@@ -164,7 +175,7 @@ $version = (Get-Content modules\Servers\Linode\pnlcs.json | ConvertFrom-Json).ve
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $src = 'modules\Servers\Linode'
 $zipPath = "dist\linode-server-module-$version.zip"
-if (Test-Path $zipPath) { Remove-Item $zipPath }
+if (Test-Path $zipPath) { throw "Refusing to overwrite $zipPath" }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
 Get-ChildItem $src -Recurse -File | Where-Object { $_.FullName -notmatch '\\\.mimosa\\' } | ForEach-Object {
     $rel = $_.FullName.Substring((Resolve-Path $src).Path.Length + 1).Replace('\', '/')

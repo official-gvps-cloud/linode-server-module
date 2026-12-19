@@ -26,15 +26,21 @@
             </p>
         @endif
 
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;">
+        <div class="linode-admin-grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 18px;align-items:start;">
             <div class="form-group" style="margin:0;">
                 <label class="form-label" style="font-size:11px;">Store URL</label>
                 <input type="text" name="product_slug" value="{{ $product->slug }}" class="form-control" style="font-size:12px;" placeholder="vps-1" data-slug-input>
-                <div style="font-size:11px;color:#888;margin-top:4px;">
+                <div style="font-size:11px;color:#888;margin-top:4px;overflow-wrap:anywhere;line-height:1.5;">
                     Customer-facing URL segment:
-                    <span style="font-family:monospace;" data-slug-preview data-slug-base="{{ url('/client/store/configure') }}">{{ url('/client/store/configure/'.$product->slug) }}</span>
+                    <span style="font-family:monospace;overflow-wrap:anywhere;" data-slug-preview data-slug-base="{{ url('/client/store/configure') }}">{{ url('/client/store/configure/'.$product->slug) }}</span>
                     &mdash; must be unique; a duplicate gets a numeric suffix. Old links stop working when it changes.
                 </div>
+            </div>
+            <div class="form-group" style="margin:0;">
+                <label class="form-label" for="linode-inbound" style="font-size:11px;">Store card: inbound speed (Gbps)</label>
+                @php($inboundGbps = \Modules\Servers\Linode\StorePlans::configuredInboundGbps($cfg))
+                <input type="number" min="0.001" max="999999999" step="0.001" id="linode-inbound" name="linode_inbound_gbps" value="{{ $inboundGbps ?? '' }}" placeholder="40" class="form-control">
+                <div style="font-size:11px;color:#888;margin-top:4px;">Optional display value. Leave blank for the catalogue speed or the default 40 Gbps.</div>
             </div>
             <div class="form-group" style="margin:0;">
                 <label class="form-label" style="font-size:11px;">Region</label>
@@ -84,7 +90,7 @@
             </div>
         </div>
 
-        <div style="display:flex;flex-wrap:wrap;gap:18px;margin:12px 0;align-items:flex-end;">
+        <div class="linode-admin-grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 18px;margin:16px 0 12px;align-items:end;">
             <div class="form-group" style="margin:0;">
                 <label class="form-label" style="font-size:11px;">Backups</label>
                 <select name="linode_backups_mode" class="form-control" style="font-size:12px;">
@@ -95,7 +101,7 @@
             </div>
             <div class="form-group" style="margin:0;">
                 <label class="form-label" style="font-size:11px;">Backups price / month</label>
-                <input type="number" step="0.01" min="0" name="order_backups_price" value="{{ number_format((float) ($orderBackupsPrice ?? 0), 2, '.', '') }}" class="form-control" style="font-size:12px;max-width:130px;">
+                <input type="number" step="0.01" min="0" name="order_backups_price" value="{{ number_format((float) ($orderBackupsPrice ?? 0), 2, '.', '') }}" class="form-control" style="font-size:12px;width:100%;">
             </div>
             <div class="form-group" style="margin:0;">
                 <label class="form-label" style="font-size:11px;">Private IPv4</label>
@@ -175,13 +181,18 @@
         </div>
 
         <div class="form-group" style="margin-bottom:10px;">
-            <label class="form-label" style="font-size:11px;">Regions the customer can choose <span style="color:#888;font-weight:400;">(none selected = every region available for the plan)</span></label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <label class="form-label" style="font-size:11px;margin:0;">Regions the customer can choose <span style="color:#888;font-weight:400;">(none selected = every region available for the plan)</span></label>
+                @if(!empty($regions))
+                <button type="button" data-select-all-regions aria-controls="linode-order-regions" style="font-size:11px;line-height:1.4;padding:2px 8px;border:1px solid #d5dce5;border-radius:4px;background:transparent;color:inherit;cursor:pointer;flex:0 0 auto;">Select all available</button>
+                @endif
+            </div>
             @if(!empty($regions))
-            <div style="max-height:200px;overflow:auto;border:1px solid #ddd;border-radius:6px;padding:6px 10px;">
+            <div id="linode-order-regions" style="max-height:200px;overflow:auto;border:1px solid #ddd;border-radius:6px;padding:6px 10px;margin-top:4px;">
                 @foreach($regions as $regionId => $regionLabel)
                 @php($available = $regionAvailability[$regionId] ?? null)
                 <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400;padding:3px 0;cursor:pointer;">
-                    <input type="checkbox" name="order_regions[]" value="{{ $regionId }}" @checked(in_array((string) $regionId, (array) ($orderRegions ?? []), true))>
+                    <input type="checkbox" name="order_regions[]" value="{{ $regionId }}" @checked(in_array((string) $regionId, (array) ($orderRegions ?? []), true)) @if($available === false) disabled @endif data-region-available="{{ $available === false ? '0' : '1' }}">
                     {{ $regionLabel }}@if($available === false) <span style="color:#b45309;">&mdash; not available for this plan</span>@elseif($available === true) <span style="color:#888;">&mdash; available</span>@endif
                 </label>
                 @endforeach
@@ -209,6 +220,15 @@
     </div>
 </div>
 
+<style>
+    @media (max-width: 900px) {
+        [data-module-card="linode"] .linode-admin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+    }
+    @media (max-width: 560px) {
+        [data-module-card="linode"] .linode-admin-grid { grid-template-columns: minmax(0, 1fr) !important; }
+    }
+</style>
+
 <script>
 (function () {
     function ready() {
@@ -218,10 +238,24 @@
         function apply() {
             var on = moduleSelect.value === 'linode';
             card.style.display = on ? '' : 'none';
-            card.querySelectorAll('input,select,textarea').forEach(function (field) { field.disabled = ! on; });
+            card.querySelectorAll('input,select,textarea').forEach(function (field) {
+                field.disabled = ! on || field.getAttribute('data-region-available') === '0';
+            });
         }
         moduleSelect.addEventListener('change', apply);
         apply();
+
+        var selectAllRegions = card.querySelector('[data-select-all-regions]');
+        if (selectAllRegions) {
+            selectAllRegions.addEventListener('click', function (event) {
+                event.preventDefault();
+                card.querySelectorAll('input[type="checkbox"][name="order_regions[]"]').forEach(function (box) {
+                    if (box.disabled || box.getAttribute('data-region-available') === '0') { return; }
+                    box.checked = true;
+                    box.dispatchEvent(new Event('change', { bubbles: true }));
+                });
+            });
+        }
 
         var slug = card.querySelector('[data-slug-input]');
         var preview = card.querySelector('[data-slug-preview]');

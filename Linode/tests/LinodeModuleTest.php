@@ -15,12 +15,16 @@ use App\Models\Product;
 use App\Models\Server;
 use App\Models\Service;
 use App\Models\ServiceConfigOption;
+use App\Models\ServiceUsageMetric;
+use App\Models\Upgrade;
 use Illuminate\Contracts\Support\Renderable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Sleep;
 use Modules\Servers\Linode\LinodeModule;
 
 /**
@@ -488,9 +492,13 @@ class LinodeModuleTest extends BaseTestCase
 
     public function test_change_package_resizes_to_the_new_package(): void
     {
-        $this->withInstance();
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-nanode-1']);
 
         Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-nanode-1', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
             'api.linode.com/v4/linode/instances/123/resize' => Http::response([], 200),
         ]);
 
@@ -509,6 +517,165 @@ class LinodeModuleTest extends BaseTestCase
                 && ($body['allow_auto_disk_resize'] ?? false) === true;
         });
         $this->assertSame('g6-standard-4', $this->service->refresh()->module_data['linode_type']);
+    }
+
+    public function test_change_package_enables_backups_without_resizing(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-standard-2']);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/enable' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '1'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Backups enabled.', $result['message']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/resize'));
+        Http::assertSent(fn ($request) => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/backups/enable'));
+        $this->assertTrue((bool) $this->service->refresh()->module_data['linode_backups_enabled']);
+    }
+
+    public function test_change_package_turns_backups_off_when_the_option_is_removed(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Backups turned off.', $result['message']);
+        Http::assertSent(fn ($request) => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertFalse((bool) $this->service->refresh()->module_data['linode_backups_enabled']);
+    }
+
+    public function test_change_package_adds_a_private_ipv4_address_when_bought(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-standard-2']);
+
+        Http::fake(function ($request) {
+            $url = $request->url();
+            if ($request->method() === 'POST' && str_ends_with($url, '/instances/123/ips')) {
+                return Http::response(['address' => '192.168.130.10', 'type' => 'ipv4', 'public' => false], 200);
+            }
+            if (str_ends_with($url, '/instances/123/ips')) {
+                return Http::response(['ipv4' => ['public' => [], 'private' => []], 'ipv6' => ['ranges' => []]], 200);
+            }
+
+            return Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200);
+        });
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_private_ip' => '1'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Private IPv4 address added.', $result['message']);
+        Http::assertSent(function ($request) {
+            $body = $request->data();
+
+            return $request->method() === 'POST'
+                && str_ends_with($request->url(), '/instances/123/ips')
+                && ($body['type'] ?? '') === 'ipv4'
+                && ($body['public'] ?? true) === false;
+        });
+        $this->assertSame('192.168.130.10', $this->service->refresh()->module_data['linode_private_ipv4']);
+    }
+
+    public function test_change_package_releases_the_private_ipv4_address_when_given_up(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_private_ipv4' => '192.168.130.10',
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/ips/192.168.130.10' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_private_ip' => '0'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Private IPv4 address released.', $result['message']);
+        Http::assertSent(fn ($request) => $request->method() === 'DELETE'
+            && str_ends_with($request->url(), '/instances/123/ips/192.168.130.10'));
+        $this->assertSame('', $this->service->refresh()->module_data['linode_private_ipv4']);
+    }
+
+    public function test_upgrade_option_payloads_fit_the_upgrades_table(): void
+    {
+        $this->assertSame('text', Schema::getColumnType('upgrades', 'original_value'));
+        $this->assertSame('text', Schema::getColumnType('upgrades', 'new_value'));
+
+        $selection = [
+            ['option_id' => 2, 'sub_id' => 5, 'qty' => 1, 'unit_price' => 0, 'label' => 'Backups: No backups'],
+            ['option_id' => 3, 'sub_id' => 7, 'qty' => 1, 'unit_price' => 0, 'label' => 'Private IPv4: No private IP'],
+            ['option_id' => 4, 'sub_id' => 9, 'qty' => 1, 'unit_price' => 0, 'label' => 'Region: Toronto, CA (ca-central)'],
+            ['option_id' => 5, 'sub_id' => 24, 'qty' => 1, 'unit_price' => 0, 'label' => 'Operating system: Debian 13'],
+        ];
+        $chosen = $selection;
+        $chosen[0] = ['option_id' => 2, 'sub_id' => 6, 'qty' => 1, 'unit_price' => 3, 'label' => 'Backups: Enable backups'];
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $this->service->id,
+            'original_value' => json_encode($selection),
+            'new_value' => json_encode(['options' => $chosen, 'recurring' => 8.2]),
+            'amount' => 3.1,
+            'status' => 'pending',
+        ]);
+
+        $this->assertDatabaseHas('upgrades', ['id' => $upgrade->id, 'status' => 'pending']);
+        $this->assertSame($chosen, json_decode((string) $upgrade->fresh()->new_value, true)['options']);
+    }
+
+    public function test_the_upgrade_page_warns_about_lost_add_ons(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_backups_enabled' => true,
+            'linode_private_ipv4' => '192.168.130.10',
+        ]);
+
+        $warnings = $this->module->optionRemovalWarnings($this->service);
+
+        $this->assertCount(2, $warnings);
+        $this->assertStringContainsString('backups', strtolower($warnings[0]));
+        $this->assertStringContainsString('deleted', $warnings[0]);
+        $this->assertStringContainsString('Private IPv4', $warnings[1]);
+        $this->assertStringContainsString('released', $warnings[1]);
+
+        $this->withInstance(status: 'running');
+        $this->assertSame([], $this->module->optionRemovalWarnings($this->service));
     }
 
     // ─────────────────────────── usage ───────────────────────────
@@ -594,7 +761,7 @@ class LinodeModuleTest extends BaseTestCase
             // The usage run also warms the customer card's catalog and its
             // activity/snapshot caches.
             if (str_contains($url, '/regions') || str_contains($url, '/linode/types') || preg_match('#/images(\?|$)#', $url)
-                || str_contains($url, '/account/events') || str_ends_with($url, '/backups')) {
+                || str_contains($url, '/account/events') || str_ends_with($url, '/backups') || str_contains($url, '/stats')) {
                 return Http::response(['data' => [], 'page' => 1, 'pages' => 1, 'results' => 0], 200);
             }
 
@@ -667,7 +834,7 @@ class LinodeModuleTest extends BaseTestCase
     {
         $this->withInstance(status: 'running');
         $this->assertSame(
-            ['serverRefresh', 'serverReboot', 'serverShutdown', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns'],
+            ['serverRefresh', 'serverReboot', 'serverShutdown', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword'],
             array_keys($this->module->clientFunctions($this->service)),
         );
         $this->assertSame(
@@ -677,14 +844,16 @@ class LinodeModuleTest extends BaseTestCase
 
         $this->setInstanceStatus('offline');
         $this->assertSame(
-            ['serverRefresh', 'serverBoot', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword'],
+            ['serverRefresh', 'serverBoot', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword'],
             array_keys($this->module->clientFunctions($this->service)),
         );
 
         // A busy (or not yet known) status no longer leaves the card with
         // nothing: refreshing is exactly what a stale "provisioning" needs.
+        // The password reset stays offered - a running server is restarted
+        // around the change - while the actions that need a settled state wait.
         $this->setInstanceStatus('provisioning');
-        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns'], array_keys($this->module->clientFunctions($this->service)));
+        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword'], array_keys($this->module->clientFunctions($this->service)));
     }
 
     public function test_a_customer_can_boot_a_stopped_instance(): void
@@ -733,6 +902,138 @@ class LinodeModuleTest extends BaseTestCase
                 && str_starts_with((string) ($body['label'] ?? ''), 'cloud-vps-');
         });
         $this->assertSame(1, ModuleLog::where('module', 'linode')->where('action', 'serverSnapshot')->count());
+    }
+
+    public function test_rescue_boots_with_every_disk_attached(): void
+    {
+        $this->withInstance(status: 'running');
+
+        Http::fake(function ($request) {
+            $url = $request->url();
+            if (str_contains($url, '/disks')) {
+                return Http::response([
+                    'data' => [['id' => 10, 'label' => 'Boot'], ['id' => 11, 'label' => 'root']],
+                    'page' => 1, 'pages' => 1, 'results' => 2,
+                ], 200);
+            }
+            if (str_ends_with($url, '/rescue')) {
+                return Http::response([], 200);
+            }
+
+            return Http::response(['status' => 'running'], 200);
+        });
+
+        $result = $this->module->serverRescue($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        Http::assertSent(function ($request) {
+            $body = $request->data();
+
+            return $request->method() === 'POST'
+                && str_ends_with($request->url(), '/rescue')
+                && ($body['devices']['sda']['disk_id'] ?? 0) === 10
+                && ($body['devices']['sdb']['disk_id'] ?? 0) === 11;
+        });
+        $this->assertSame('booting', $this->service->refresh()->module_data['linode_status']);
+        $this->assertTrue($this->service->module_data['linode_rescue_mode']);
+    }
+
+    public function test_rescue_mode_explains_how_to_return_to_the_normal_system(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_rescue_mode' => true, 'linode_label' => 'web01']);
+        $this->seedCardCatalog();
+
+        $overview = $this->renderClient();
+
+        $this->assertStringContainsString('Rescue mode is active', $overview);
+        $this->assertStringContainsString('Reboot to normal system', $overview);
+        $this->assertStringContainsString('/services/'.$this->service->id.'/module/serverReboot', $overview);
+        $this->assertStringContainsString('web console and normal SSH login are unavailable', $overview);
+        $this->assertStringNotContainsString('Boot into rescue mode', $overview);
+
+        $console = $this->renderClient('console');
+        $this->assertStringContainsString('Web console unavailable in rescue mode', $console);
+        $this->assertStringContainsString('class="vps-rescue-console"', $console);
+        $this->assertStringContainsString('https://termius.com/', $console);
+        $this->assertStringContainsString('PuTTY', $console);
+        $this->assertStringNotContainsString('data-shell-url="', $console);
+
+        $settings = $this->renderClient('settings');
+        $this->assertStringContainsString('Reboot to normal system', $settings);
+        $this->assertStringContainsString('class="vps-rescue-card"', $settings);
+        $this->assertStringContainsString('https://termius.com/', $settings);
+        $this->assertStringContainsString('PuTTY', $settings);
+        $this->assertStringNotContainsString('Boot into rescue mode', $settings);
+    }
+
+    public function test_a_rescue_boot_recorded_only_in_the_module_log_is_recognised(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_label' => 'web01']);
+        $this->seedCardCatalog();
+
+        ModuleLog::create(['module' => 'linode', 'action' => 'create', 'request' => '{}', 'response' => '{"ok":true}', 'service_id' => $this->service->id]);
+        ModuleLog::create(['module' => 'linode', 'action' => 'serverRescue', 'request' => '{"devices":["sda"]}', 'response' => '{"ok":true}', 'service_id' => $this->service->id]);
+        ModuleLog::create(['module' => 'linode', 'action' => 'serverRefresh', 'request' => '{}', 'response' => '{"ok":true}', 'service_id' => $this->service->id]);
+
+        $overview = $this->renderClient();
+
+        $this->assertStringContainsString('Rescue mode is active', $overview);
+        $this->assertStringContainsString('Reboot to normal system', $overview);
+        $this->assertStringNotContainsString('Boot into rescue mode', $overview);
+        $this->assertTrue($this->service->refresh()->module_data['linode_rescue_mode']);
+
+        $console = $this->renderClient('console');
+        $this->assertStringContainsString('Web console unavailable in rescue mode', $console);
+    }
+
+    public function test_a_power_action_after_rescue_is_not_treated_as_rescue(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_label' => 'web01']);
+        $this->seedCardCatalog();
+
+        ModuleLog::create(['module' => 'linode', 'action' => 'serverRescue', 'request' => '{}', 'response' => '{"ok":true}', 'service_id' => $this->service->id]);
+        ModuleLog::create(['module' => 'linode', 'action' => 'reboot', 'request' => '{}', 'response' => '{"ok":true}', 'service_id' => $this->service->id]);
+
+        $overview = $this->renderClient();
+
+        $this->assertStringNotContainsString('Rescue mode is active', $overview);
+        $this->assertFalse($this->service->refresh()->module_data['linode_rescue_mode']);
+
+        $settings = $this->renderClient('settings');
+        $this->assertStringContainsString('Boot into rescue mode', $settings);
+    }
+
+    public function test_a_normal_reboot_exits_rescue_mode(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_rescue_mode' => true]);
+
+        Http::fake(function ($request) {
+            if (str_ends_with($request->url(), '/reboot')) {
+                return Http::response([], 200);
+            }
+
+            return Http::response(['status' => 'running'], 200);
+        });
+
+        $result = $this->module->serverReboot($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $data = $this->service->refresh()->module_data;
+        $this->assertSame('rebooting', $data['linode_status']);
+        $this->assertFalse($data['linode_rescue_mode']);
+    }
+
+    public function test_rescue_waits_while_the_instance_is_busy(): void
+    {
+        $this->withInstance(status: 'running');
+
+        Http::fake(['https://api.linode.com/v4/linode/instances/123' => Http::response(['status' => 'rebooting'], 200)]);
+
+        $result = $this->module->serverRescue($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('INSTANCE_BUSY', $result['error_code']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/rescue'));
     }
 
     // ─────────────────────────── client and staff panels ───────────────────────────
@@ -920,18 +1221,117 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertSame('myapp.example.net', $this->service->domain);
     }
 
-    public function test_a_password_reset_needs_the_instance_powered_off(): void
+    public function test_a_password_reset_shuts_a_running_instance_down_and_starts_it_again(): void
     {
+        Sleep::fake();
         $this->withInstance(status: 'running');
         $this->app['request']->merge(['new_password' => 'Sup3rSecret!', 'new_password_confirmation' => 'Sup3rSecret!']);
 
-        Http::fake(['https://api.linode.com/v4/linode/instances/123' => Http::response(['status' => 'running'], 200)]);
+        $liveCalls = 0;
+        Http::fake(function ($request) use (&$liveCalls) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown') || str_ends_with($url, '/password') || str_ends_with($url, '/boot')) {
+                return Http::response([], 200);
+            }
+
+            $liveCalls++;
+
+            return Http::response(['status' => $liveCalls === 1 ? 'running' : ($liveCalls === 2 ? 'shutting_down' : 'offline')], 200);
+        });
+
+        $result = $this->module->serverPassword($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertSame('Sup3rSecret!', $this->service->refresh()->password);
+        $this->assertSame('booting', $this->service->module_data['linode_status']);
+        $this->assertStringContainsString('restarted', $result['message']);
+
+        // The exact order: shut down, wait until the instance reports
+        // offline, reset, start again.
+        $order = [];
+        Http::assertSent(function ($request) use (&$order) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown')) {
+                $order[] = 'shutdown';
+            } elseif (str_ends_with($url, '/password')) {
+                $order[] = 'password';
+            } elseif (str_ends_with($url, '/boot')) {
+                $order[] = 'boot';
+            }
+
+            return true;
+        });
+        $this->assertSame(['shutdown', 'password', 'boot'], $order);
+        Sleep::assertSlept(fn ($duration) => $duration->totalSeconds === 2.0, 2);
+    }
+
+    public function test_a_password_reset_can_leave_the_instance_powered_off(): void
+    {
+        Sleep::fake();
+        $this->withInstance(status: 'running');
+        $this->app['request']->merge([
+            'new_password' => 'Sup3rSecret!',
+            'new_password_confirmation' => 'Sup3rSecret!',
+            'reboot_after' => '0',
+        ]);
+
+        $liveCalls = 0;
+        Http::fake(function ($request) use (&$liveCalls) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown') || str_ends_with($url, '/password') || str_ends_with($url, '/boot')) {
+                return Http::response([], 200);
+            }
+
+            $liveCalls++;
+
+            return Http::response(['status' => $liveCalls === 1 ? 'running' : 'offline'], 200);
+        });
+
+        $result = $this->module->serverPassword($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('powered off', $result['message']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/boot'));
+        $this->assertSame('offline', $this->service->refresh()->module_data['linode_status']);
+    }
+
+    public function test_a_password_reset_gives_up_while_the_shutdown_is_still_running(): void
+    {
+        Sleep::fake();
+        $this->withInstance(status: 'running');
+        $this->app['request']->merge(['new_password' => 'Sup3rSecret!', 'new_password_confirmation' => 'Sup3rSecret!']);
+
+        $liveCalls = 0;
+        Http::fake(function ($request) use (&$liveCalls) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown') || str_ends_with($url, '/password') || str_ends_with($url, '/boot')) {
+                return Http::response([], 200);
+            }
+
+            return Http::response(['status' => ++$liveCalls === 1 ? 'running' : 'shutting_down'], 200);
+        });
 
         $result = $this->module->serverPassword($this->service);
 
         $this->assertFalse($result['success']);
-        $this->assertSame('INSTANCE_RUNNING', $result['error_code']);
-        $this->assertStringContainsString('Shut the instance down', $result['message']);
+        $this->assertSame('INSTANCE_STOPPING', $result['error_code']);
+        $this->assertTrue($result['retryable']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/password'));
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/boot'));
+        $this->assertSame('shutting_down', $this->service->refresh()->module_data['linode_status']);
+    }
+
+    public function test_a_password_reset_waits_while_the_instance_is_busy(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->app['request']->merge(['new_password' => 'Sup3rSecret!', 'new_password_confirmation' => 'Sup3rSecret!']);
+
+        Http::fake(['https://api.linode.com/v4/linode/instances/123' => Http::response(['status' => 'rebooting'], 200)]);
+
+        $result = $this->module->serverPassword($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('INSTANCE_BUSY', $result['error_code']);
         Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/password'));
     }
 
@@ -1206,6 +1606,24 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('/client/store/configure/my-plan-url-2', $html);
     }
 
+    public function test_inbound_speed_is_saved_as_decimal_gbps_without_reconversion(): void
+    {
+        $product = $this->service->product;
+        $input = ['linode_section' => '1', 'linode_inbound_gbps' => '0.25'];
+
+        $this->assertSame([], $this->module->validateProductPanel($input, $product));
+        $this->module->saveProductPanel($product, $input);
+        $this->assertSame(0.25, $product->fresh()->config_options['linode_inbound_gbps']);
+        $this->assertArrayNotHasKey('linode_inbound_mbps', $product->fresh()->config_options);
+
+        $this->module->saveProductPanel($product, $input);
+        $this->assertSame(0.25, $product->fresh()->config_options['linode_inbound_gbps']);
+        $this->module->saveProductPanel($product, ['linode_section' => '1', 'linode_inbound_gbps' => '']);
+        $this->assertArrayNotHasKey('linode_inbound_gbps', $product->fresh()->config_options);
+        $html = $this->module->productPanel($product->fresh())->render();
+        $this->assertMatchesRegularExpression('/name="linode_inbound_gbps"[^>]*value=""[^>]*placeholder="40"/', $html);
+    }
+
     public function test_the_region_choice_defaults_to_where_the_plan_can_run(): void
     {
         $product = $this->service->product;
@@ -1372,6 +1790,142 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertMatchesRegularExpression('/style="color:#73BA25"\s*>\s*<svg/', $html);
     }
 
+    public function test_store_cards_only_publish_plan_limits_and_offered_regions(): void
+    {
+        $product = $this->service->product;
+        $product->group->update(['hidden' => false]);
+        $group = ConfigOptionGroup::create(['name' => 'VPS locations']);
+        $product->configOptionGroups()->attach($group->id);
+        $region = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_region|Region', 'option_type' => 'dropdown']);
+        ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'ca-central|Toronto, CA (ca-central)']);
+        ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'hidden|Unavailable', 'hidden' => true]);
+        Http::fake(['*/linode/types*' => Http::response(['data' => [[
+            'id' => 'g6-standard-2', 'vcpus' => 2, 'memory' => 4096, 'disk' => 81920,
+            'transfer' => 4000, 'network_out' => 4000, 'price' => ['monthly' => 99],
+        ]]])]);
+        $url = route('client.store.configure', $product, false);
+        $cards = \Modules\Servers\Linode\StorePlans::cards();
+        $this->assertSame([
+            '4 GB RAM', '2 vCPUs', '80 GB SSD storage', '4 TB monthly transfer',
+            '40 Gbps inbound', '4 Gbps outbound',
+        ], array_column($cards[$url]['rows'], 1));
+        $html = view()->file(dirname(__DIR__).'/resources/views/store-plans.blade.php', compact('cards'))->render();
+        $this->assertStringContainsString('pn-res', $html);
+        $this->assertStringNotContainsString('g6-standard-2', $html);
+        $this->assertStringNotContainsString('Unavailable', $html);
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_inbound_mbps' => 5000]]);
+        $this->assertContains('5 Gbps inbound', array_column(\Modules\Servers\Linode\StorePlans::cards()[$url]['rows'], 1));
+        // The one known legacy value was entered as Gbps; every other old
+        // value remains Mbps, including fractional-Gbps display values.
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_inbound_mbps' => 40]]);
+        $this->assertContains('40 Gbps inbound', array_column(\Modules\Servers\Linode\StorePlans::cards()[$url]['rows'], 1));
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_inbound_mbps' => 40000]]);
+        $this->assertContains('40 Gbps inbound', array_column(\Modules\Servers\Linode\StorePlans::cards()[$url]['rows'], 1));
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_inbound_mbps' => 500]]);
+        $this->assertContains('0.5 Gbps inbound', array_column(\Modules\Servers\Linode\StorePlans::cards()[$url]['rows'], 1));
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_inbound_gbps' => 0.25]]);
+        $this->assertContains('0.25 Gbps inbound', array_column(\Modules\Servers\Linode\StorePlans::cards()[$url]['rows'], 1));
+        foreach (['linode_backups|Backups', 'linode_private_ip|Private IPv4'] as $key) {
+            $feature = ConfigOption::create(['group_id' => $group->id, 'option_name' => $key, 'option_type' => 'dropdown']);
+            ConfigOptionSub::create(['config_id' => $feature->id, 'option_name' => '0|Disabled']);
+            ConfigOptionSub::create(['config_id' => $feature->id, 'option_name' => '1|Enabled']);
+        }
+        $rows = \Modules\Servers\Linode\StorePlans::cards()[$url]['rows'];
+        $this->assertSame(['Backups', 'Private IPv4'], array_column($rows, 2));
+        $this->assertSame(['Disabled', 'Enabled'], array_values($rows[6][1]));
+        $html = view()->file(dirname(__DIR__).'/resources/views/store-plans.blade.php', ['cards' => \Modules\Servers\Linode\StorePlans::cards()])->render();
+        $this->assertStringNotContainsString('vps_region', $html);
+        $this->assertStringNotContainsString('Choose location', $html);
+        $this->assertStringNotContainsString('Toronto, CA', $html);
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => !$request->hasHeader('Authorization'));
+        $product->update(['hidden' => true]);
+        $this->assertSame([], \Modules\Servers\Linode\StorePlans::cards());
+    }
+
+    public function test_checkout_wizard_only_enhances_linodes_on_the_configure_route(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        $request = \Illuminate\Http\Request::create('/client/store/configure/example');
+        $route = new \Illuminate\Routing\Route('GET', 'client/store/configure/{product}', fn () => '');
+        $route->bind($request);
+        $request->setRouteResolver(fn () => $route);
+        $this->app->instance('request', $request);
+
+        $product = $this->service->product;
+        $route->setParameter('product', $product);
+        $html = hook_output('ClientAreaHeadOutput');
+        $this->assertStringContainsString('Configuration steps', $html);
+        $this->assertStringContainsString('linode-os-cards', $html);
+        $this->assertStringContainsString('data-linode-region-map', $html);
+        // Provider region codes stay internal (mapping/search); clients only
+        // see city names in the list, marker controls and announcements.
+        $this->assertStringContainsString('data-ln-rm-search', $html);
+        $this->assertStringNotContainsString('ln-rm-opt-code', $html);
+        $this->assertStringNotContainsString('data-ln-rm-selected-code', $html);
+        $this->assertStringNotContainsString('data-region-code', $html);
+        $this->assertStringContainsString('stripSummaryCode', $html);
+        $this->assertStringContainsString('City or country', $html);
+        // Cluster hover labels carry only the count, never a continent name.
+        $this->assertStringContainsString("return count + ' locations';", $html);
+        $this->assertStringNotContainsString("area + ' \\u00b7 ' + count", $html);
+        // The world SVG must be inlined by the view itself. Compiled Blade runs
+        // from storage/framework/views, so a __DIR__ asset lookup would omit it
+        // and leave the picker without a map.
+        $this->assertStringContainsString('<svg class="ln-rm-svg"', $html);
+        $this->assertStringContainsString('class="ln-rm-land"', $html);
+        $this->assertSame(1, substr_count($html, 'class="ln-rm-land"'));
+        // The map view comes after the wizard so it sees the preselected region.
+        $this->assertGreaterThan(
+            strrpos($html, "form.classList.add('ln-setup')"),
+            strpos($html, 'data-linode-region-map')
+        );
+
+        $product->server_type = 'other';
+        $html = hook_output('ClientAreaHeadOutput');
+        $this->assertStringNotContainsString('Configuration steps', $html);
+        $this->assertStringNotContainsString('linode-os-cards', $html);
+        $this->assertStringNotContainsString('data-linode-region-map', $html);
+    }
+
+    public function test_the_upgrade_page_hides_region_and_operating_system_options(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+
+        $group = ConfigOptionGroup::create(['name' => 'Upgrade choices']);
+        $region = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_region|Region', 'option_type' => 'dropdown']);
+        $image = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_image|Operating system', 'option_type' => 'dropdown']);
+
+        $this->app->instance('request', \Illuminate\Http\Request::create('/client/services/'.$this->service->id.'/upgrade'));
+        $html = hook_output('ClientAreaHeadOutput');
+
+        foreach ([$region->id, $image->id] as $id) {
+            $this->assertStringContainsString('#uopt-'.$id, $html);
+            $this->assertStringContainsString('#popt-'.$id, $html);
+            $this->assertStringContainsString(':has(#uopt-'.$id.')', $html);
+            $this->assertStringContainsString(':has(#popt-'.$id.')', $html);
+        }
+
+        // Only the upgrade page: the ordinary service page is left alone.
+        $this->app->instance('request', \Illuminate\Http\Request::create('/client/services/'.$this->service->id));
+        $this->assertStringNotContainsString('#uopt-'.$region->id, hook_output('ClientAreaHeadOutput'));
+    }
+
+    public function test_checkout_wizard_protects_vps_details_and_excludes_domain_purchase_controls(): void
+    {
+        $html = view()->file(dirname(__DIR__).'/resources/views/checkout-wizard.blade.php')->render();
+
+        $this->assertStringContainsString('[name="domain_option"]', $html);
+        $this->assertStringContainsString('control.disabled = true', $html);
+        $this->assertStringContainsString("input.type = 'password'", $html);
+        $this->assertStringContainsString('aria-pressed', $html);
+        $this->assertStringContainsString('SSH public keys', $html);
+        $this->assertStringContainsString('Cloud-init user data', $html);
+        $this->assertStringContainsString('hostnameValue.textContent', $html);
+        $this->assertStringNotContainsString("element('span', '', 'Domain')", $html);
+        $this->assertStringNotContainsString('value.textContent = domain', $html);
+    }
+
     public function test_the_checkout_view_shows_order_field_descriptions(): void
     {
         $html = view()->file(
@@ -1381,6 +1935,33 @@ class LinodeModuleTest extends BaseTestCase
 
         $this->assertStringContainsString('linode-field-hint', $html);
         $this->assertStringContainsString('The name given to the instance.', $html);
+    }
+
+    public function test_checkout_os_versions_are_selectable_before_activating_the_card(): void
+    {
+        $html = view()->file(
+            dirname(__DIR__).'/resources/views/checkout-os-cards.blade.php',
+            ['logos' => [], 'fieldHints' => []]
+        )->render();
+
+        $this->assertStringNotContainsString('.disabled = ! on', $html);
+        $this->assertStringContainsString("versions.addEventListener('pointerdown'", $html);
+        $this->assertStringContainsString("versions.addEventListener('change', choose)", $html);
+        $this->assertStringContainsString('option.selected = version.value === select.value', $html);
+        $this->assertStringContainsString('select.value = versions.value', $html);
+    }
+
+    public function test_the_checkout_os_source_select_stays_visually_hidden_against_form_and_theme_overrides(): void
+    {
+        $html = view()->file(
+            dirname(__DIR__).'/resources/views/checkout-os-cards.blade.php',
+            ['logos' => [], 'fieldHints' => []]
+        )->render();
+
+        $this->assertStringContainsString(
+            '.linode-os-original{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;clip-path:inset(50%)!important;white-space:nowrap!important;border:0!important}',
+            $html
+        );
     }
 
     public function test_without_a_catalog_the_reinstall_offers_only_the_recorded_image(): void
@@ -1771,7 +2352,7 @@ class LinodeModuleTest extends BaseTestCase
         // Busy until the next refresh reports the real status: only the
         // always-available entries remain.
         $this->assertSame('snapshotting', $this->service->refresh()->module_data['linode_status']);
-        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns'], array_keys($this->module->clientFunctions($this->service)));
+        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword'], array_keys($this->module->clientFunctions($this->service)));
     }
 
     public function test_a_trailing_null_does_not_blank_a_reading(): void
@@ -1818,6 +2399,72 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('Transfer left', $html);
         $this->assertStringContainsString('200 MB', $html);
         $this->assertStringContainsString('only', $html);
+    }
+
+    public function test_the_panel_formats_transfer_in_the_same_units_as_the_summary_tile(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_specs' => ['transfer' => 2000]]);
+
+        // The same byte values the live usage endpoint reports: KB until a
+        // whole MB, then MB, GB and TB, two decimals at most.
+        foreach ([
+            [92943, '90.76 KB'],
+            [1048576, '1 MB'],
+            [1073741824, '1 GB'],
+            [450971566080, '420 GB'],
+            [0, '0 KB'],
+        ] as [$bytes, $expected]) {
+            ServiceUsageMetric::where('service_id', $this->service->id)->delete();
+            ServiceUsageMetric::create([
+                'service_id' => $this->service->id,
+                'metric_key' => 'bandwidth',
+                'label' => 'Monthly transfer',
+                'unit' => 'bytes',
+                'used' => $bytes,
+                'limit' => 450971566080,
+            ]);
+            $this->service->refresh();
+
+            $html = (string) $this->module->clientAreaPanel($this->service);
+
+            $this->assertStringContainsString('>'.$expected.' of 420 GB', $html);
+            // The panel also carries the matching JavaScript formatter.
+            $this->assertStringContainsString("['KB', 'MB', 'GB', 'TB', 'PB']", $html);
+            $this->assertStringContainsString('Math.floor(value * 100 + 0.5)', $html);
+        }
+    }
+
+    public function test_the_overview_draws_the_cached_24_hour_graphs(): void
+    {
+        $this->withInstance(status: 'running');
+        Cache::put('linode_stats_123', [
+            'cpu' => [5.0, 12.5, 20.0],
+            'net_in' => [1.5, 2.0, 0.5],
+            'net_out' => [0.5, 1.0, 0.25],
+            'io' => [120.0, 80.0, 40.0],
+            'points' => 3,
+        ], now()->addHours(2));
+
+        $html = $this->renderClient();
+
+        $this->assertStringContainsString('Resource activity', $html);
+        $this->assertStringContainsString('CPU usage', $html);
+        $this->assertStringContainsString('Network in', $html);
+        $this->assertStringContainsString('Disk I/O', $html);
+        $this->assertStringContainsString('vps-spark', $html);
+        // Graphs are read from the cache: the page never waits on the API.
+        Http::assertNothingSent();
+    }
+
+    public function test_the_overview_waits_for_readings_before_drawing_graphs(): void
+    {
+        $this->withInstance(status: 'running');
+        Cache::forget('linode_stats_123');
+
+        $html = $this->renderClient();
+
+        $this->assertStringNotContainsString('Resource activity', $html);
+        Http::assertNothingSent();
     }
 
     // ─────────────────────────── reverse DNS ───────────────────────────
@@ -1959,20 +2606,20 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('default', $html);
     }
 
-    public function test_the_card_is_broken_into_separate_cards(): void
+    public function test_the_card_opens_each_management_area_as_its_own_tab(): void
     {
         $this->withInstance(status: 'running', data: ['linode_label' => 'web01', 'linode_ipv4' => '203.0.113.42']);
 
         $html = (string) $this->module->clientAreaPanel($this->service);
 
-        // The main page: server and usage, and a button for each section.
-        foreach (['Cloud VPS server', 'Usage &amp; billing', 'Manage', 'Access &amp; DNS', 'Controls', 'Snapshots', 'Reinstall'] as $heading) {
+        // The overview: server and usage, and a tab for every area.
+        foreach (['Cloud VPS server', 'Usage &amp; billing', 'Overview', 'Web console', 'Access &amp; DNS', 'Snapshots &amp; Backups', 'Recent activity', 'Settings'] as $heading) {
             $this->assertStringContainsString($heading, $html);
         }
 
-        // Manage leads the panel, above the server and usage cards.
-        $this->assertStringContainsString('vps-manage', $html);
-        $this->assertLessThan(strpos($html, 'Usage &amp; billing'), strpos($html, 'vps-manage'));
+        // The old manage/launch links are gone.
+        $this->assertStringNotContainsString('vps-manage', $html);
+        $this->assertStringNotContainsString('vps-launch', $html);
 
         // PNLCS's transfer metric and stat tiles are folded into the summary.
         $this->assertStringContainsString('vps-summary', $html);
@@ -1986,8 +2633,8 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('<div class="sv-ph vps-ph">', $html);
         $this->assertStringContainsString('vps-chip', $html);
 
-        // Each button opens that section as its own page, with a way back.
-        foreach (['access', 'controls', 'snapshots', 'reinstall'] as $key) {
+        // Each tab is a real page of its own for deep links and no-JS use.
+        foreach (['console', 'access', 'snapshots', 'activity', 'settings'] as $key) {
             $this->assertStringContainsString('vps_section='.$key, $html);
         }
 
@@ -1996,6 +2643,44 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('Back to server', $access);
         $this->assertStringNotContainsString('Usage &amp; billing', $access);
         $this->assertStringNotContainsString('<div class="vps-summary"', $access);
+
+        // The console has its own tab and endpoint.
+        $console = $this->renderClient('console');
+        $this->assertStringContainsString('Web console', $console);
+        $this->assertStringContainsString('data-vps-console', $console);
+        $this->assertStringContainsString('/vps/shell', $console);
+
+        // Settings carries the password reset even while the server runs.
+        $settings = $this->renderClient('settings');
+        $this->assertStringContainsString('name="new_password"', $settings);
+        $this->assertStringContainsString('name="reboot_after"', $settings);
+        $this->assertStringContainsString('Reset root password', $settings);
+        $this->assertStringContainsString('rescue', strtolower($settings));
+        $this->assertStringContainsString('data-os-picker', $this->renderClient('reinstall'));
+    }
+
+    public function test_the_overview_shows_the_add_on_state_and_the_upgrade_link(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_private_ipv4' => '192.168.130.10']);
+
+        $html = $this->renderClient();
+
+        $this->assertStringContainsString('Plan &amp; add-ons', $html);
+        $this->assertStringContainsString('Backups', $html);
+        $this->assertStringContainsString('Not enabled', $html);
+        $this->assertStringContainsString('Assigned · 192.168.130.10', $html);
+        $this->assertStringContainsString('/client/services/'.$this->service->id.'/upgrade', $html);
+    }
+
+    public function test_the_snapshots_tab_points_to_the_plan_when_backups_are_off(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => false]);
+
+        $snapshots = $this->renderClient('snapshots');
+
+        $this->assertStringContainsString('Backups are not enabled', $snapshots);
+        $this->assertStringContainsString('/client/services/'.$this->service->id.'/upgrade', $snapshots);
+        $this->assertStringNotContainsString('Take snapshot', $snapshots);
     }
 
     public function test_account_on_server_answers_true_false_or_unknown(): void
@@ -2408,6 +3093,54 @@ class LinodeModuleTest extends BaseTestCase
         // An unrelated save with the page as shown keeps it disabled.
         $this->module->saveProductPanel($product, ['linode_section' => '1', 'order_option_region' => '1', 'order_regions' => ['us-east']]);
         $this->assertDoesNotMatchRegularExpression('/value="eu-west"\s+checked/', $this->module->productPanel($product)->render());
+    }
+
+    public function test_the_region_list_has_an_accessible_select_all_available_control(): void
+    {
+        $product = $this->service->product;
+
+        $this->fakeCatalog(
+            regions: ['us-east' => 'Newark, NJ', 'eu-west' => 'London, UK', 'ca-central' => 'Toronto, CA'],
+            availability: ['us-east' => true, 'eu-west' => false, 'ca-central' => true],
+        );
+
+        $this->module->saveProductPanel($product, [
+            'linode_section' => '1',
+            'order_option_region' => '1',
+            'order_regions' => ['us-east', 'ca-central'],
+        ]);
+
+        $html = $this->module->productPanel($product)->render();
+
+        // A real button, never a submit control, tied to the checkbox list.
+        $this->assertMatchesRegularExpression(
+            '/<button[^>]*type="button"[^>]*data-select-all-regions[^>]*aria-controls="linode-order-regions"[^>]*>Select all available<\/button>/',
+            $html
+        );
+        $this->assertStringContainsString('id="linode-order-regions"', $html);
+
+        // Regions the plan cannot host are disabled and explicitly marked
+        // unavailable; available regions keep their normal checkbox.
+        $this->assertMatchesRegularExpression('/<input[^>]*value="us-east"[^>]*data-region-available="1"/', $html);
+        $this->assertDoesNotMatchRegularExpression('/<input[^>]*value="us-east"[^>]*\bdisabled\b/', $html);
+        $this->assertMatchesRegularExpression('/<input[^>]*value="eu-west"[^>]*\bdisabled\b[^>]*data-region-available="0"/', $html);
+
+        // Select all uses only existing enabled/available region checkboxes
+        // and cannot submit the surrounding product form.
+        $this->assertStringContainsString('event.preventDefault()', $html);
+        $this->assertStringContainsString("if (box.disabled || box.getAttribute('data-region-available') === '0') { return; }", $html);
+        $this->assertStringContainsString('box.checked = true;', $html);
+        $this->assertStringContainsString("field.disabled = ! on || field.getAttribute('data-region-available') === '0';", $html);
+
+        // Existing restriction/save behavior stays intact: only offered
+        // available regions are stored, and the disabled region stays out.
+        $region = ConfigOption::where('option_name', 'like', 'linode_region|%')->first();
+        $this->assertNotNull($region);
+        $this->assertSame(
+            ['us-east', 'ca-central'],
+            $region->subs()->where('hidden', false)->orderBy('sort_order')->get()->map(fn ($sub) => explode('|', (string) $sub->option_name, 2)[0])->all()
+        );
+        $this->assertTrue($region->subs()->where('option_name', 'like', 'eu-west|%')->doesntExist());
     }
 
     public function test_the_live_snapshot_keeps_tiles_when_linode_has_no_data_yet(): void
