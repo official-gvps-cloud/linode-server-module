@@ -31,7 +31,7 @@ use Modules\Servers\Linode\LinodeModule;
  * Runs inside a PNLCS install:
  *
  *   cd modules/Servers/Linode
- *   ../../../../vendor/bin/phpunit -c phpunit.xml
+ *   ../../../vendor/bin/phpunit -c phpunit.xml
  *
  * Every HTTP call is faked; no Linode API token is needed.
  */
@@ -545,6 +545,7 @@ class LinodeModuleTest extends BaseTestCase
 
     public function test_change_package_turns_backups_off_when_the_option_is_removed(): void
     {
+        $this->app->instance('request', \Illuminate\Http\Request::create('/admin/services', 'POST', ['linode_confirm_loss' => 1]));
         $this->withInstance(status: 'running', data: [
             'linode_type' => 'g6-standard-2',
             'linode_backups_enabled' => true,
@@ -607,6 +608,7 @@ class LinodeModuleTest extends BaseTestCase
 
     public function test_change_package_releases_the_private_ipv4_address_when_given_up(): void
     {
+        $this->app->instance('request', \Illuminate\Http\Request::create('/admin/services', 'POST', ['linode_confirm_loss' => 1]));
         $this->withInstance(status: 'running', data: [
             'linode_type' => 'g6-standard-2',
             'linode_private_ipv4' => '192.168.130.10',
@@ -629,6 +631,1037 @@ class LinodeModuleTest extends BaseTestCase
         Http::assertSent(fn ($request) => $request->method() === 'DELETE'
             && str_ends_with($request->url(), '/instances/123/ips/192.168.130.10'));
         $this->assertSame('', $this->service->refresh()->module_data['linode_private_ipv4']);
+    }
+
+    public function test_change_package_refuses_to_cancel_backups_without_acknowledgement(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertTrue((bool) $this->service->refresh()->module_data['linode_backups_enabled']);
+    }
+
+    public function test_change_package_refuses_to_release_the_private_ipv4_without_acknowledgement(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_private_ipv4' => '192.168.130.10',
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_private_ip' => '0'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+        Http::assertNotSent(fn ($request) => $request->method() === 'DELETE'
+            && str_ends_with($request->url(), '/instances/123/ips/192.168.130.10'));
+        $this->assertSame('192.168.130.10', $this->service->refresh()->module_data['linode_private_ipv4']);
+    }
+
+    public function test_the_package_preflight_blocks_a_lossy_move_until_it_is_acknowledged(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $blocked = $this->module->packageChangeProblems($this->service, $target);
+        $this->assertNotEmpty($blocked['problems']);
+        $this->assertSame([], $blocked['warnings']);
+
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['linode_confirm_loss' => 1]
+        ));
+        $allowed = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertSame([], $allowed['problems']);
+        $this->assertNotEmpty($allowed['warnings']);
+        // Checked, but not accepted yet: nothing may be remembered until core
+        // creates the Upgrade (a later refusal must not leave consent behind).
+        $this->assertArrayNotHasKey('linode_loss_consents', $this->service->refresh()->module_data);
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+        $this->module->recordUpgradeConsent($upgrade);
+
+        $entry = $this->service->refresh()->module_data['linode_loss_consents'][0] ?? null;
+        $this->assertIsArray($entry);
+        $this->assertSame($upgrade->id, $entry['upgrade_id']);
+        $this->assertSame($target->id, $entry['product_id']);
+        $this->assertTrue($entry['backups']);
+        $this->assertFalse($entry['private_ipv4']);
+    }
+
+    public function test_a_refused_request_does_not_replace_a_pending_upgrades_consent(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+        $other = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-4'],
+        ]);
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['linode_confirm_loss' => 1]
+        ));
+        $this->module->recordUpgradeConsent($upgrade);
+        $accepted = $this->service->refresh()->module_data['linode_loss_consents'];
+
+        // A second request for another package may be refused by core after
+        // packageFit() (payable pending upgrade, open renewal, no price).
+        // Assessing it must leave the accepted upgrade's consent untouched.
+        $this->module->packageChangeProblems($this->service, $other);
+
+        $this->assertSame($accepted, $this->service->refresh()->module_data['linode_loss_consents']);
+    }
+
+    public function test_consent_bound_to_a_finished_upgrade_does_not_authorize_a_later_loss(): void
+    {
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+            'linode_loss_consents' => [[
+                'upgrade_id' => 9001,
+                'product_id' => $target->id,
+                'backups' => true,
+                'private_ipv4' => false,
+                'at' => now()->getTimestamp(),
+            ]],
+        ]);
+
+        // The upgrade that consent belonged to is already completed; a new
+        // direct change must not inherit it.
+        Upgrade::forceCreate([
+            'id' => 9001,
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'completed',
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'id' => $target->id,
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+    }
+
+    public function test_a_legacy_consent_created_long_before_its_upgrade_is_stale(): void
+    {
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+            'linode_loss_consent' => [
+                'backups' => true,
+                'private_ipv4' => false,
+                'product_id' => $target->id,
+                'at' => now()->subMinutes(5)->getTimestamp(),
+            ],
+        ]);
+
+        Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'id' => $target->id,
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+    }
+
+    public function test_an_unchecked_backups_checkbox_on_the_plan_form_counts_as_a_loss(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+        $group = ConfigOptionGroup::create(['name' => 'Target plan options']);
+        $target->configOptionGroups()->attach($group->id);
+        $backups = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_backups|Backups',
+            'option_type' => 'checkbox',
+        ]);
+        ConfigOptionSub::create(['config_id' => $backups->id, 'option_name' => '1|Enable backups']);
+
+        // The service already holds the checkbox row, which is what core's
+        // carriedSelection() carries for a checkbox.
+        $currentGroup = ConfigOptionGroup::create(['name' => 'Current plan options']);
+        $this->service->product->configOptionGroups()->attach($currentGroup->id);
+        $current = ConfigOption::create([
+            'group_id' => $currentGroup->id,
+            'option_name' => 'linode_backups|Backups',
+            'option_type' => 'checkbox',
+        ]);
+        $currentSub = ConfigOptionSub::create(['config_id' => $current->id, 'option_name' => '1|Enable backups']);
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $current->id,
+            'option_id' => $currentSub->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+
+        $post = fn (array $options) => \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['plan_options_shown' => [$target->id => 1], 'plan_options' => [$target->id => $options]]
+        );
+
+        // The options block was shown and the checkbox left unchecked: it
+        // posts nothing, which must not be read as "keep the current choice".
+        $this->app->instance('request', $post([]));
+        $this->assertNotEmpty($this->module->packageChangeProblems($this->service, $target)['problems']);
+
+        // Ticking it keeps backups, so it is not a loss.
+        $this->app->instance('request', $post([$backups->id => 1]));
+        $this->assertSame([], $this->module->packageChangeProblems($this->service, $target)['problems']);
+
+        // A GET has no submitted options form: the present choice carries over.
+        $this->app->instance('request', \Illuminate\Http\Request::create('/client/services/'.$this->service->id.'/upgrade', 'GET'));
+        $this->assertSame([], $this->module->packageChangeProblems($this->service, $target)['problems']);
+    }
+
+    public function test_change_package_uses_the_consent_kept_for_the_paid_upgrade(): void
+    {
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+            'linode_loss_consent' => [
+                'backups' => true,
+                'private_ipv4' => false,
+                'product_id' => $target->id,
+                'at' => now()->getTimestamp(),
+            ],
+        ]);
+
+        // The paid upgrade the customer acknowledged is still pending.
+        Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'id' => $target->id,
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertArrayNotHasKey('linode_loss_consent', $this->service->refresh()->module_data);
+    }
+
+    public function test_a_recent_consent_does_not_authorize_a_direct_change_without_a_pending_upgrade(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+            'linode_loss_consent' => [
+                'backups' => true,
+                'private_ipv4' => false,
+                'product_id' => $this->service->product_id,
+                'at' => now()->getTimestamp(),
+            ],
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'id' => $this->service->product_id,
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertTrue((bool) $this->service->refresh()->module_data['linode_backups_enabled']);
+    }
+
+    public function test_change_package_refuses_non_affirmative_acknowledgements(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        $payloads = [
+            'scalar false string' => 'false',
+            'scalar no string' => 'no',
+            'scalar false boolean' => false,
+            'array false string' => ['backups' => 'false'],
+            'array no string' => ['backups' => 'no'],
+            'array zero string' => ['backups' => '0'],
+            'nested array' => ['backups' => ['1']],
+            'empty array' => [],
+        ];
+
+        foreach ($payloads as $label => $payload) {
+            $this->app->instance('request', \Illuminate\Http\Request::create(
+                '/admin/services',
+                'POST',
+                ['linode_confirm_loss' => $payload]
+            ));
+
+            $result = $this->module->changePackage($this->service, [
+                'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+            ]);
+
+            $this->assertFalse($result['success'], $label);
+            $this->assertSame('CONFIRM_LOSS', $result['error_code'], $label);
+        }
+
+        Http::assertNotSent(fn ($request) => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertTrue((bool) $this->service->refresh()->module_data['linode_backups_enabled']);
+    }
+
+    public function test_change_package_accepts_an_affirmative_per_item_acknowledgement(): void
+    {
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services',
+            'POST',
+            ['linode_confirm_loss' => ['backups' => '1']]
+        ));
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_backups_enabled' => true,
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Backups turned off.', $result['message']);
+        Http::assertSent(fn ($request) => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/backups/cancel'));
+    }
+
+    public function test_the_package_preflight_rejects_non_affirmative_acknowledgements(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $payloads = [
+            'scalar false string' => 'false',
+            'scalar no string' => 'no',
+            'array false string' => ['backups' => 'false'],
+            'array no string' => ['backups' => 'no'],
+            'nested array' => ['backups' => ['1']],
+            'wrong key' => ['private_ipv4' => '1'],
+            'empty array' => [],
+        ];
+
+        foreach ($payloads as $label => $payload) {
+            $this->app->instance('request', \Illuminate\Http\Request::create(
+                '/client/services/'.$this->service->id.'/upgrade',
+                'POST',
+                ['linode_confirm_loss' => $payload]
+            ));
+
+            $result = $this->module->packageChangeProblems($this->service, $target);
+            $this->assertNotEmpty($result['problems'], $label);
+            $this->assertSame([], $result['warnings'], $label);
+        }
+
+        $this->assertArrayNotHasKey('linode_loss_consent', $this->service->refresh()->module_data);
+    }
+
+    public function test_the_package_preflight_accepts_a_per_item_acknowledgement(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['linode_confirm_loss' => ['backups' => '1', 'private_ipv4' => 'false']]
+        ));
+
+        $allowed = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertSame([], $allowed['problems']);
+        $this->assertNotEmpty($allowed['warnings']);
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+        $this->module->recordUpgradeConsent($upgrade);
+
+        $entry = $this->service->refresh()->module_data['linode_loss_consents'][0] ?? null;
+        $this->assertIsArray($entry);
+        $this->assertSame($upgrade->id, $entry['upgrade_id']);
+        $this->assertTrue($entry['backups']);
+    }
+
+    public function test_the_preflight_refuses_a_package_in_another_region_before_invoicing(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_region' => 'us-east']);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_region' => 'us-west'],
+        ]);
+
+        $result = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertCount(1, $result['problems']);
+        $this->assertStringContainsString('Region mismatch', $result['problems'][0]);
+        $this->assertStringContainsString('us-west', $result['problems'][0]);
+        $this->assertStringContainsString('us-east', $result['problems'][0]);
+        $this->assertSame([], $result['warnings']);
+
+        // The matching region is not a problem.
+        $target->update(['config_options' => ['package_name' => 'g6-standard-2', 'linode_region' => 'us-east']]);
+        $this->assertSame([], $this->module->packageChangeProblems($this->service, $target->refresh())['problems']);
+    }
+
+    public function test_the_preflight_checks_the_carried_region_selection(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_region' => 'us-east']);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_region' => 'us-east'],
+        ]);
+        $group = ConfigOptionGroup::create(['name' => 'Target region']);
+        $target->configOptionGroups()->attach($group->id);
+        $region = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_region|Region',
+            'option_type' => 'dropdown',
+        ]);
+        ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'us-west|Fremont, CA', 'sort_order' => 1]);
+        ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'eu-west|London, UK', 'sort_order' => 2]);
+
+        // Carried selection has no matching visible choice, so core takes the
+        // first sub-option. That would move the instance; refuse before the
+        // invoice rather than at changePackage() after payment.
+        $result = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertNotEmpty($result['problems']);
+        $this->assertStringContainsString('Region mismatch', $result['problems'][0]);
+        $this->assertStringContainsString('us-west', $result['problems'][0]);
+    }
+
+    public function test_the_preflight_checks_the_submitted_region_selection(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_region' => 'us-east']);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_region' => 'us-east'],
+        ]);
+        $group = ConfigOptionGroup::create(['name' => 'Target region']);
+        $target->configOptionGroups()->attach($group->id);
+        $region = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_region|Region',
+            'option_type' => 'dropdown',
+        ]);
+        $east = ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'us-east|Newark, NJ', 'sort_order' => 1]);
+        $west = ConfigOptionSub::create(['config_id' => $region->id, 'option_name' => 'us-west|Fremont, CA', 'sort_order' => 2]);
+
+        $post = fn (int $subId) => \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['plan_options_shown' => [$target->id => 1], 'plan_options' => [$target->id => [$region->id => $subId]]]
+        );
+
+        $this->app->instance('request', $post($west->id));
+        $mismatch = $this->module->packageChangeProblems($this->service, $target);
+        $this->assertNotEmpty($mismatch['problems']);
+        $this->assertStringContainsString('Region mismatch', $mismatch['problems'][0]);
+
+        $this->app->instance('request', $post($east->id));
+        $this->assertSame([], $this->module->packageChangeProblems($this->service, $target)['problems']);
+    }
+
+    public function test_hidden_plan_options_do_not_count_as_keeping_an_add_on(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+        $group = ConfigOptionGroup::create(['name' => 'Hidden target options']);
+        $target->configOptionGroups()->attach($group->id);
+        $backups = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_backups|Backups',
+            'option_type' => 'dropdown',
+            'hidden' => true,
+        ]);
+        $sub = ConfigOptionSub::create(['config_id' => $backups->id, 'option_name' => '1|Enable backups']);
+
+        // Core's groupsFor() drops hidden options, so this posted value never
+        // reaches the accepted selection and cannot be used to claim backups
+        // stay on.
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['plan_options_shown' => [$target->id => 1], 'plan_options' => [$target->id => [$backups->id => $sub->id]]]
+        ));
+
+        $result = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertNotEmpty($result['problems']);
+        $this->assertStringContainsString('Backups will be turned off', $result['problems'][0]);
+    }
+
+    public function test_hidden_sub_options_do_not_count_as_keeping_an_add_on(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+        $group = ConfigOptionGroup::create(['name' => 'Target options']);
+        $target->configOptionGroups()->attach($group->id);
+        $backups = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_backups|Backups',
+            'option_type' => 'dropdown',
+        ]);
+        ConfigOptionSub::create(['config_id' => $backups->id, 'option_name' => '0|No backups', 'sort_order' => 1]);
+        $hidden = ConfigOptionSub::create([
+            'config_id' => $backups->id,
+            'option_name' => '1|Enable backups',
+            'sort_order' => 2,
+            'hidden' => true,
+        ]);
+
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['plan_options_shown' => [$target->id => 1], 'plan_options' => [$target->id => [$backups->id => $hidden->id]]]
+        ));
+
+        $result = $this->module->packageChangeProblems($this->service, $target);
+
+        $this->assertNotEmpty($result['problems']);
+        $this->assertStringContainsString('Backups will be turned off', $result['problems'][0]);
+    }
+
+    public function test_a_deferred_same_product_option_loss_uses_the_consent_of_its_accepted_upgrade(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $product = $this->service->product;
+        [$backups, $on, $off] = $this->backupsOptionsFor($product);
+
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $on->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_region' => 'us-east',
+            'linode_backups_enabled' => true,
+        ]);
+
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/options',
+            'POST',
+            ['linode_confirm_loss' => 1]
+        ));
+
+        // OptionUpgradeService::request() creates this after validating the
+        // selection; the hooked Upgrade::created listener records consent.
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $this->service->id,
+            'original_value' => json_encode([['option_id' => $backups->id, 'sub_id' => $on->id, 'qty' => 1, 'unit_price' => 0, 'label' => 'Backups: Enable backups']]),
+            'new_value' => json_encode(['options' => [
+                ['option_id' => $backups->id, 'sub_id' => $off->id, 'qty' => 1, 'unit_price' => 0, 'label' => 'Backups: No backups'],
+            ], 'recurring' => 10.0]),
+            'amount' => 1.0,
+            'status' => 'pending',
+        ]);
+
+        $this->assertTrue((bool) ($this->service->refresh()->module_data['linode_loss_consents'][0]['backups'] ?? false));
+
+        // What OptionUpgradeService::apply() does before calling the module:
+        // write the accepted selection and mark the upgrade completed. The
+        // payment request itself carries no form acknowledgement.
+        ServiceConfigOption::where('service_id', $this->service->id)->delete();
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $off->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+        $upgrade->update(['status' => 'completed']);
+        $this->app->instance('request', \Illuminate\Http\Request::create('/client/invoices/1/pay', 'POST'));
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running', 'region' => 'us-east',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service->fresh(), $product->toArray());
+
+        $this->assertTrue($result['success'], $result['message']);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+        $this->assertSame([], $this->service->refresh()->module_data['linode_loss_consents'] ?? []);
+    }
+
+    public function test_a_payment_request_cannot_post_consent_for_a_deferred_same_product_loss(): void
+    {
+        $product = $this->service->product;
+        [$backups, $on, $off] = $this->backupsOptionsFor($product);
+
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $on->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_region' => 'us-east',
+            'linode_backups_enabled' => true,
+        ]);
+
+        // Simulate a legacy/deferred row that reached the database without
+        // acknowledgement (the client POST preflight is tested separately).
+        // No consent entry exists.
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/options',
+            'GET'
+        ));
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $this->service->id,
+            'original_value' => json_encode([]),
+            'new_value' => json_encode(['options' => [
+                ['option_id' => $backups->id, 'sub_id' => $off->id, 'qty' => 1, 'unit_price' => 0, 'label' => 'Backups: No backups'],
+            ], 'recurring' => 10.0]),
+            'amount' => 1.0,
+            'status' => 'pending',
+        ]);
+
+        ServiceConfigOption::where('service_id', $this->service->id)->delete();
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $off->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+        $upgrade->update(['status' => 'completed']);
+
+        // A crafted field on the later payment request must not stand in for
+        // the acknowledgement that was never captured.
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/invoices/1/pay',
+            'POST',
+            ['linode_confirm_loss' => 1]
+        ));
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running', 'region' => 'us-east',
+                'backups' => ['enabled' => true],
+            ], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service->fresh(), $product->toArray());
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_LOSS', $result['error_code']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+    }
+
+    public function test_an_unconfirmed_same_product_option_loss_is_refused_before_the_upgrade_is_created(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $product = $this->service->product;
+        [$backups, $on, $off] = $this->backupsOptionsFor($product);
+
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $on->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_region' => 'us-east',
+            'linode_backups_enabled' => true,
+        ]);
+
+        $payload = [
+            'client_id' => $this->service->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $this->service->id,
+            'original_value' => json_encode([]),
+            'new_value' => json_encode(['options' => [
+                ['option_id' => $backups->id, 'sub_id' => $off->id, 'qty' => 1, 'unit_price' => 0, 'label' => 'Add-on: Off'],
+            ], 'recurring' => 10.0]),
+            'amount' => 1.0,
+            'status' => 'pending',
+        ];
+
+        foreach ([
+            'missing acknowledgement' => [],
+            'non-affirmative acknowledgement' => ['linode_confirm_loss' => 'false'],
+        ] as $label => $input) {
+            $this->app->instance('request', \Illuminate\Http\Request::create(
+                '/client/services/'.$this->service->id.'/options',
+                'POST',
+                $input
+            ));
+
+            try {
+                Upgrade::create($payload);
+                $this->fail('Created a lossy option upgrade with '.$label.'.');
+            } catch (\Illuminate\Validation\ValidationException $e) {
+                $this->assertArrayHasKey('linode_confirm_loss', $e->errors(), $label);
+            }
+
+            $this->assertSame(0, Upgrade::where('rel_id', $this->service->id)->count(), $label);
+        }
+    }
+
+    public function test_the_option_loss_guard_leaves_non_linode_and_non_client_changes_untouched(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        // A non-Linode service on the same client options URL is not ours.
+        $otherProduct = Product::factory()->create(['server_type' => 'other']);
+        $otherService = Service::factory()->create([
+            'client_id' => Client::factory()->create()->id,
+            'product_id' => $otherProduct->id,
+            'status' => 'active',
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/client/services/'.$otherService->id.'/options',
+            'POST'
+        ));
+        $otherUpgrade = Upgrade::create([
+            'client_id' => $otherService->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $otherService->id,
+            'original_value' => json_encode([]),
+            'new_value' => json_encode(['options' => [], 'recurring' => 1.0]),
+            'amount' => 1.0,
+            'status' => 'pending',
+        ]);
+        $this->assertDatabaseHas('upgrades', ['id' => $otherUpgrade->id, 'status' => 'pending']);
+
+        // The same lossy Linode option upgrade created outside the client
+        // options POST (admin/API/legacy path) is left to the apply-time gate.
+        $product = $this->service->product;
+        [$backups, $on, $off] = $this->backupsOptionsFor($product);
+        ServiceConfigOption::create([
+            'service_id' => $this->service->id,
+            'config_id' => $backups->id,
+            'option_id' => $on->id,
+            'qty' => 1,
+            'unit_price' => 0,
+        ]);
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-2',
+            'linode_region' => 'us-east',
+            'linode_backups_enabled' => true,
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create('/admin/services', 'POST'));
+        $adminUpgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'configoptions',
+            'rel_id' => $this->service->id,
+            'original_value' => json_encode([]),
+            'new_value' => json_encode(['options' => [
+                ['option_id' => $backups->id, 'sub_id' => $off->id, 'qty' => 1, 'unit_price' => 0, 'label' => 'Add-on: Off'],
+            ], 'recurring' => 10.0]),
+            'amount' => 1.0,
+            'status' => 'pending',
+        ]);
+        $this->assertDatabaseHas('upgrades', ['id' => $adminUpgrade->id, 'status' => 'pending']);
+    }
+
+    public function test_a_stored_consent_without_a_positive_consented_product_does_not_authorize_the_change(): void
+    {
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        foreach ([
+            'missing product_id' => ['backups' => true, 'private_ipv4' => false],
+            'zero product_id' => ['backups' => true, 'private_ipv4' => false, 'product_id' => 0],
+        ] as $label => $consent) {
+            $this->withInstance(status: 'running', data: [
+                'linode_type' => 'g6-standard-2',
+                'linode_backups_enabled' => true,
+                'linode_loss_consent' => $consent + ['at' => now()->getTimestamp()],
+            ]);
+
+            Upgrade::create([
+                'client_id' => $this->service->client_id,
+                'type' => 'product',
+                'rel_id' => $this->service->id,
+                'original_value' => (string) $this->service->product_id,
+                'new_value' => (string) $target->id,
+                'amount' => 5.0,
+                'status' => 'pending',
+            ]);
+
+            $result = $this->module->changePackage($this->service, [
+                'id' => $target->id,
+                'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+            ]);
+
+            $this->assertFalse($result['success'], $label);
+            $this->assertSame('CONFIRM_LOSS', $result['error_code'], $label);
+        }
+
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+    }
+
+    public function test_malformed_stored_consent_flags_do_not_authorize_the_change(): void
+    {
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running',
+                'backups' => ['enabled' => true],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/backups/cancel' => Http::response([], 200),
+        ]);
+
+        foreach (['false', 'no', '1', 1, [1], null] as $flag) {
+            $this->withInstance(status: 'running', data: [
+                'linode_type' => 'g6-standard-2',
+                'linode_backups_enabled' => true,
+                'linode_loss_consent' => [
+                    'backups' => $flag,
+                    'private_ipv4' => false,
+                    'product_id' => $target->id,
+                    'at' => now()->getTimestamp(),
+                ],
+            ]);
+
+            Upgrade::create([
+                'client_id' => $this->service->client_id,
+                'type' => 'product',
+                'rel_id' => $this->service->id,
+                'original_value' => (string) $this->service->product_id,
+                'new_value' => (string) $target->id,
+                'amount' => 5.0,
+                'status' => 'pending',
+            ]);
+
+            $result = $this->module->changePackage($this->service, [
+                'id' => $target->id,
+                'config_options' => ['package_name' => 'g6-standard-2', 'linode_backups' => '0'],
+            ]);
+
+            $this->assertFalse($result['success'], 'Accepted flag '.json_encode($flag).'.');
+            $this->assertSame('CONFIRM_LOSS', $result['error_code'], 'Accepted flag '.json_encode($flag).'.');
+        }
+
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/backups/cancel'));
+    }
+
+    public function test_change_package_fails_fast_when_the_instance_cannot_be_read(): void
+    {
+        $this->withInstance(status: 'running');
+
+        Http::fake(['api.linode.com/v4/linode/instances/123' => Http::response([], 500)]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-4'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/resize'));
+    }
+
+    public function test_change_package_refuses_a_region_that_drifted_from_the_instance(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-standard-2']);
+
+        Http::fake(['api.linode.com/v4/linode/instances/123' => Http::response([
+            'id' => 123, 'type' => 'g6-standard-2', 'status' => 'running', 'region' => 'us-east',
+            'backups' => ['enabled' => false],
+        ], 200)]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-2', 'linode_region' => 'us-west'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('REGION_CHANGE', $result['error_code']);
     }
 
     public function test_upgrade_option_payloads_fit_the_upgrades_table(): void
@@ -834,17 +1867,17 @@ class LinodeModuleTest extends BaseTestCase
     {
         $this->withInstance(status: 'running');
         $this->assertSame(
-            ['serverRefresh', 'serverReboot', 'serverShutdown', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword'],
+            ['serverRefresh', 'serverReboot', 'serverShutdown', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword', 'serverResetSshHostKey'],
             array_keys($this->module->clientFunctions($this->service)),
         );
         $this->assertSame(
-            ['serverShutdown', 'serverReboot', 'serverSnapshot', 'serverRefresh'],
+            ['serverShutdown', 'serverReboot', 'serverSnapshot', 'serverRefresh', 'serverResetSshHostKey', 'serverRebaselineTransfer'],
             array_keys($this->module->adminActions($this->service)),
         );
 
         $this->setInstanceStatus('offline');
         $this->assertSame(
-            ['serverRefresh', 'serverBoot', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword'],
+            ['serverRefresh', 'serverBoot', 'serverRescue', 'serverSnapshot', 'serverRestore', 'serverRebuild', 'serverRename', 'serverRdns', 'serverPassword', 'serverResetSshHostKey'],
             array_keys($this->module->clientFunctions($this->service)),
         );
 
@@ -853,7 +1886,7 @@ class LinodeModuleTest extends BaseTestCase
         // The password reset stays offered - a running server is restarted
         // around the change - while the actions that need a settled state wait.
         $this->setInstanceStatus('provisioning');
-        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword'], array_keys($this->module->clientFunctions($this->service)));
+        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword', 'serverResetSshHostKey'], array_keys($this->module->clientFunctions($this->service)));
     }
 
     public function test_a_customer_can_boot_a_stopped_instance(): void
@@ -1089,20 +2122,34 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('invalid or expired', $result['error']);
     }
 
-    public function test_rate_limit_is_retried_once_and_reports_the_wait(): void
+    public function test_an_unexpected_client_error_is_not_leaked_to_the_caller(): void
     {
+        Http::fake(fn () => throw new \RuntimeException('internal detail: bearer test-token'));
+
+        $result = (new \Modules\Servers\Linode\LinodeClient('test-token'))->get('account');
+
+        $this->assertFalse($result['ok']);
+        $this->assertStringNotContainsString('internal detail', $result['error']);
+        $this->assertStringNotContainsString('test-token', $result['error']);
+        $this->assertStringContainsString('unexpectedly', $result['error']);
+    }
+
+    public function test_a_rate_limit_is_reported_without_an_in_request_retry(): void
+    {
+        // Even a short Retry-After is returned, never slept on inside the
+        // request: the retry queue honours it instead of holding a worker.
         Http::fake([
             'api.linode.com/v4/account' => Http::sequence()
-                ->push([], 429, ['Retry-After' => '7'])
-                ->push([], 429, ['Retry-After' => '7']),
+                ->push([], 429, ['Retry-After' => '3'])
+                ->push([], 429, ['Retry-After' => '3']),
         ]);
 
         $result = (new \Modules\Servers\Linode\LinodeClient('test-token'))->get('account');
 
         $this->assertFalse($result['ok']);
         $this->assertSame(429, $result['status']);
-        $this->assertSame(7, $result['retry_after']);
-        Http::assertSentCount(2);
+        $this->assertSame(3, $result['retry_after']);
+        Http::assertSentCount(1);
     }
 
     // ─────────────────────────── customer management ───────────────────────────
@@ -1244,7 +2291,7 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertTrue($result['success'], $result['message']);
         $this->assertSame('Sup3rSecret!', $this->service->refresh()->password);
         $this->assertSame('booting', $this->service->module_data['linode_status']);
-        $this->assertStringContainsString('restarted', $result['message']);
+        $this->assertStringContainsString('restarted and is coming back online', $result['message']);
 
         // The exact order: shut down, wait until the instance reports
         // offline, reset, start again.
@@ -1319,6 +2366,89 @@ class LinodeModuleTest extends BaseTestCase
         Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/password'));
         Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/boot'));
         $this->assertSame('shutting_down', $this->service->refresh()->module_data['linode_status']);
+        // The reboot is still owed to a retry, even if the instance is
+        // already offline by then.
+        $this->assertTrue($this->service->module_data['linode_password_reboot_pending']);
+
+        // A retry while it is still shutting down stays retryable instead of
+        // becoming a dead INSTANCE_BUSY.
+        $retry = $this->module->serverPassword($this->service);
+        $this->assertFalse($retry['success']);
+        $this->assertSame('INSTANCE_STOPPING', $retry['error_code']);
+        $this->assertTrue($retry['retryable']);
+    }
+
+    public function test_a_retry_after_a_shutdown_timeout_still_boots_the_instance(): void
+    {
+        Sleep::fake();
+        $this->withInstance(status: 'running');
+        $this->app['request']->merge(['new_password' => 'Sup3rSecret!', 'new_password_confirmation' => 'Sup3rSecret!']);
+
+        $offline = false;
+        $liveCalls = 0;
+        Http::fake(function ($request) use (&$offline, &$liveCalls) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown') || str_ends_with($url, '/password') || str_ends_with($url, '/boot')) {
+                return Http::response([], 200);
+            }
+
+            $liveCalls++;
+
+            return Http::response(['status' => $offline ? 'offline' : ($liveCalls === 1 ? 'running' : 'shutting_down')], 200);
+        });
+
+        // First submit: shutdown never finishes inside the bounded wait.
+        $first = $this->module->serverPassword($this->service);
+        $this->assertFalse($first['success']);
+        $this->assertSame('INSTANCE_STOPPING', $first['error_code']);
+
+        // Second submit, now that the provider reports the instance offline:
+        // the earlier request's reboot intent must still boot it.
+        $offline = true;
+        $second = $this->module->serverPassword($this->service);
+
+        $this->assertTrue($second['success'], $second['message']);
+        $this->assertStringContainsString('restarted', $second['message']);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/boot'));
+        $this->assertFalse((bool) $this->service->refresh()->module_data['linode_password_reboot_pending']);
+        $this->assertSame('booting', $this->service->module_data['linode_status']);
+    }
+
+    public function test_a_retry_after_a_shutdown_timeout_honours_the_opt_out(): void
+    {
+        Sleep::fake();
+        $this->withInstance(status: 'running');
+        $this->app['request']->merge([
+            'new_password' => 'Sup3rSecret!',
+            'new_password_confirmation' => 'Sup3rSecret!',
+            'reboot_after' => '0',
+        ]);
+
+        $offline = false;
+        $liveCalls = 0;
+        Http::fake(function ($request) use (&$offline, &$liveCalls) {
+            $url = $request->url();
+            if (str_ends_with($url, '/shutdown') || str_ends_with($url, '/password') || str_ends_with($url, '/boot')) {
+                return Http::response([], 200);
+            }
+
+            $liveCalls++;
+
+            return Http::response(['status' => $offline ? 'offline' : ($liveCalls === 1 ? 'running' : 'shutting_down')], 200);
+        });
+
+        $first = $this->module->serverPassword($this->service);
+        $this->assertFalse($first['success']);
+        $this->assertFalse((bool) $this->service->refresh()->module_data['linode_password_reboot_pending']);
+
+        // The instance finishes shutting down for the retry, but the customer
+        // opted out of the restart, so it stays off.
+        $offline = true;
+        $second = $this->module->serverPassword($this->service);
+
+        $this->assertTrue($second['success'], $second['message']);
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/boot'));
+        $this->assertSame('offline', $this->service->refresh()->module_data['linode_status']);
     }
 
     public function test_a_password_reset_waits_while_the_instance_is_busy(): void
@@ -1406,16 +2536,22 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertSame('CONFIRM_MISMATCH', $result['error_code']);
     }
 
-    public function test_a_reinstall_needs_the_typed_confirmation_and_mails_the_new_password(): void
+    public function test_a_reinstall_needs_the_typed_confirmation_and_keeps_the_password_private(): void
     {
         $this->withInstance(status: 'running', data: ['linode_image' => 'linode/ubuntu24.04']);
         $this->service->update(['domain' => 'web01.example.com']);
+
+        // A pin from the previous installation must not survive the reinstall.
+        $data = $this->service->module_data;
+        $data['linode_ssh_host_key'] = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICQxSgN9O+OCI4aWYgijx4KT4MGKDyY+WAa+/z/WGAAq';
+        $this->service->update(['module_data' => $data]);
 
         // Wrong word: nothing is sent.
         $this->app['request']->merge(['confirm' => 'nope']);
         $result = $this->module->serverRebuild($this->service);
         $this->assertFalse($result['success']);
         $this->assertSame('CONFIRM_MISMATCH', $result['error_code']);
+        $this->assertArrayHasKey('linode_ssh_host_key', $this->service->refresh()->module_data);
 
         $this->app['request']->merge(['confirm' => 'web01.example.com']);
         Http::fake(['https://api.linode.com/v4/linode/instances/123/rebuild' => Http::response([], 200)]);
@@ -1425,6 +2561,13 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertTrue($result['success'], $result['message']);
         $this->assertNotEmpty($this->service->refresh()->password);
         $this->assertSame('rebuilding', $this->service->module_data['linode_status']);
+        $this->assertArrayNotHasKey('linode_ssh_host_key', $this->service->module_data);
+        $this->assertStringNotContainsString($this->service->password, $result['message']);
+        $messages = app('mailer')->getSymfonyTransport()->messages();
+        $this->assertNotEmpty($messages);
+        $body = $messages->last()->getOriginalMessage()->getTextBody();
+        $this->assertStringContainsString('Reset root password', $body);
+        $this->assertStringNotContainsString($this->service->password, $body);
 
         Http::assertSent(fn ($request) => str_ends_with($request->url(), '/rebuild')
             && ($request->data()['image'] ?? '') === 'linode/ubuntu24.04'
@@ -1843,6 +2986,50 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertSame([], \Modules\Servers\Linode\StorePlans::cards());
     }
 
+    public function test_a_failed_store_catalogue_is_not_cached_as_success(): void
+    {
+        $product = $this->service->product;
+        $product->group->update(['hidden' => false]);
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2']]);
+
+        Http::fake(['*/linode/types*' => Http::sequence()
+            ->push([], 500)
+            ->push(['data' => [[
+                'id' => 'g6-standard-2', 'vcpus' => 2, 'memory' => 4096, 'disk' => 81920, 'transfer' => 4000,
+            ]]], 200),
+        ]);
+
+        // The failure is not stored for ten minutes: the next request asks
+        // again and gets the real catalogue.
+        \Modules\Servers\Linode\StorePlans::cards();
+        $cards = \Modules\Servers\Linode\StorePlans::cards();
+
+        $url = route('client.store.configure', $product, false);
+        $this->assertContains('4 GB RAM', array_column($cards[$url]['rows'], 1));
+    }
+
+    public function test_a_cold_store_catalogue_uses_last_good_specs_while_the_lock_is_held(): void
+    {
+        $product = $this->service->product;
+        $product->group->update(['hidden' => false]);
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2']]);
+
+        Cache::put('linode_store_last_specs_v1', ['g6-standard-2' => ['memory' => 4096]], now()->addDays(7));
+
+        $lock = Cache::lock('linode_store_specs_v1_lock', 10);
+        $this->assertTrue($lock->get());
+
+        Http::fake();
+
+        try {
+            $cards = \Modules\Servers\Linode\StorePlans::cards();
+            Http::assertNothingSent();
+            $this->assertContains('4 GB RAM', array_column($cards[route('client.store.configure', $product, false)]['rows'], 1));
+        } finally {
+            $lock->release();
+        }
+    }
+
     public function test_checkout_wizard_only_enhances_linodes_on_the_configure_route(): void
     {
         require dirname(__DIR__).'/hooks.php';
@@ -1895,6 +3082,8 @@ class LinodeModuleTest extends BaseTestCase
         $group = ConfigOptionGroup::create(['name' => 'Upgrade choices']);
         $region = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_region|Region', 'option_type' => 'dropdown']);
         $image = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_image|Operating system', 'option_type' => 'dropdown']);
+        $customBackups = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_backups|Add-on A', 'option_type' => 'dropdown']);
+        $customPrivate = ConfigOption::create(['group_id' => $group->id, 'option_name' => 'linode_private_ip|Add-on B', 'option_type' => 'dropdown']);
 
         $this->app->instance('request', \Illuminate\Http\Request::create('/client/services/'.$this->service->id.'/upgrade'));
         $html = hook_output('ClientAreaHeadOutput');
@@ -1906,9 +3095,132 @@ class LinodeModuleTest extends BaseTestCase
             $this->assertStringContainsString(':has(#popt-'.$id.')', $html);
         }
 
+        // The data-loss acknowledgement core has no control for.
+        $this->assertStringContainsString('linode_confirm_loss', $html);
+        $this->assertStringContainsString('new_product_id', $html);
+        // Select-only option forms post config_options through <select>, so
+        // the form match must not be limited to <input> controls.
+        $this->assertStringContainsString('[name="new_product_id"], [name^="config_options["]', $html);
+        // The acknowledgement must be inserted into the owning form (the
+        // option form's submit button is a direct child of the form).
+        $this->assertStringContainsString('form.insertBefore(label, anchor)', $html);
+        $this->assertStringNotContainsString('submit.parentNode.parentNode.insertBefore', $html);
+        // Ticking the acknowledgement may only unlock radios blocked by a
+        // data loss; a region mismatch stays disabled.
+        $this->assertStringContainsString('lossBlocked', $html);
+        $this->assertStringContainsString('Region mismatch', $html);
+        // Custom-labelled backup/private-IP options are found by their actual
+        // option ids in config_options controls, not only by English text.
+        $lossIds = ConfigOption::query()
+            ->where(fn ($query) => $query
+                ->where('option_name', 'like', 'linode_backups|%')
+                ->orWhere('option_name', 'like', 'linode_private_ip|%'))
+            ->orderBy('id')
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+        $this->assertStringContainsString('var lossOptionIds = '.json_encode($lossIds, JSON_UNESCAPED_SLASHES).';', $html);
+        $this->assertStringContainsString('config_options[', $html);
+        $this->assertStringContainsString('hasLossControl', $html);
+        $this->assertContains((int) $customBackups->id, $lossIds);
+        $this->assertContains((int) $customPrivate->id, $lossIds);
+
         // Only the upgrade page: the ordinary service page is left alone.
         $this->app->instance('request', \Illuminate\Http\Request::create('/client/services/'.$this->service->id));
         $this->assertStringNotContainsString('#uopt-'.$region->id, hook_output('ClientAreaHeadOutput'));
+    }
+
+    public function test_the_upgrade_hook_binds_consent_to_the_accepted_upgrade_only(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $this->withInstance(status: 'running', data: ['linode_backups_enabled' => true]);
+        $target = Product::factory()->create([
+            'server_type' => 'linode',
+            'config_options' => ['package_name' => 'g6-standard-2'],
+        ]);
+
+        $post = \Illuminate\Http\Request::create(
+            '/client/services/'.$this->service->id.'/upgrade',
+            'POST',
+            ['linode_confirm_loss' => 1]
+        );
+        $this->app->instance('request', $post);
+
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $target->id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        $entry = $this->service->refresh()->module_data['linode_loss_consents'][0] ?? null;
+        $this->assertIsArray($entry);
+        $this->assertSame($upgrade->id, $entry['upgrade_id']);
+        $this->assertTrue($entry['backups']);
+    }
+
+    public function test_the_admin_service_edit_form_gets_the_linode_loss_acknowledgement_only_for_active_linode_services(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+
+        $requestFor = function (string $path, Service $service) {
+            $request = \Illuminate\Http\Request::create($path, 'GET');
+            $route = new \Illuminate\Routing\Route('GET', 'admin/services/{service}', fn () => '');
+            $route->bind($request);
+            $route->setParameter('service', $service);
+            $request->setRouteResolver(fn () => $route);
+
+            return $request;
+        };
+
+        // The setUp service is pending, so admin update() does not call the
+        // module's changePackage() path yet.
+        $this->app->instance('request', $requestFor('/admin/services/'.$this->service->id, $this->service));
+        $this->assertStringNotContainsString('linode_confirm_loss', hook_output('AdminAreaFooterOutput'));
+
+        // Active Linode service with an active server and product: inject the
+        // acknowledgement into the edit form only (POST + _method PUT +
+        // product_id select).
+        $this->service->forceFill(['status' => 'active'])->save();
+        $this->service->refresh();
+        $this->app->instance('request', $requestFor('/admin/services/'.$this->service->id, $this->service));
+        $html = hook_output('AdminAreaFooterOutput');
+
+        $this->assertStringContainsString('linode_confirm_loss', $html);
+        $this->assertStringContainsString('select[name="product_id"]', $html);
+        $this->assertStringContainsString('input[name="_method"]', $html);
+        $this->assertStringContainsString('Only required when this change removes Backups or the Private IPv4 address', $html);
+        $this->assertStringContainsString('form.insertBefore(label, submit)', $html);
+
+        // Non-Linode services are untouched.
+        $otherProduct = Product::factory()->create(['server_type' => 'custom']);
+        $otherServer = Server::factory()->create(['type' => 'custom', 'active' => true, 'disabled' => false]);
+        $otherService = Service::factory()->create([
+            'client_id' => $this->service->client_id,
+            'product_id' => $otherProduct->id,
+            'server_id' => $otherServer->id,
+            'status' => 'active',
+        ]);
+        $this->app->instance('request', $requestFor('/admin/services/'.$otherService->id, $otherService));
+        $this->assertStringNotContainsString('linode_confirm_loss', hook_output('AdminAreaFooterOutput'));
+
+        // An inactive server is not an active Linode change target either.
+        $inactiveServer = Server::factory()->create(['type' => 'linode', 'active' => false, 'disabled' => false]);
+        $linodeProduct = Product::factory()->create(['server_type' => 'linode']);
+        $inactiveService = Service::factory()->create([
+            'client_id' => $this->service->client_id,
+            'product_id' => $linodeProduct->id,
+            'server_id' => $inactiveServer->id,
+            'status' => 'active',
+        ]);
+        $this->app->instance('request', $requestFor('/admin/services/'.$inactiveService->id, $inactiveService));
+        $this->assertStringNotContainsString('linode_confirm_loss', hook_output('AdminAreaFooterOutput'));
     }
 
     public function test_checkout_wizard_protects_vps_details_and_excludes_domain_purchase_controls(): void
@@ -2352,7 +3664,7 @@ class LinodeModuleTest extends BaseTestCase
         // Busy until the next refresh reports the real status: only the
         // always-available entries remain.
         $this->assertSame('snapshotting', $this->service->refresh()->module_data['linode_status']);
-        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword'], array_keys($this->module->clientFunctions($this->service)));
+        $this->assertSame(['serverRefresh', 'serverRename', 'serverRdns', 'serverPassword', 'serverResetSshHostKey'], array_keys($this->module->clientFunctions($this->service)));
     }
 
     public function test_a_trailing_null_does_not_blank_a_reading(): void
@@ -2946,11 +4258,173 @@ class LinodeModuleTest extends BaseTestCase
         $this->module->usageUpdate($this->server);
         $this->assertSame(0, BillableItem::count());
 
-        // The allowance resets: the old period's remainder is billed.
+        // A UTC month boundary alone changes nothing: the provider still
+        // reports the same counter, so it is neither reset nor billed.
+        $this->travelTo(now('UTC')->addMonthNoOverflow()->startOfMonth()->addHour());
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(0, BillableItem::count());
+
+        // The provider's counter actually resets: the first low reading is
+        // only a candidate, the second confirms it and bills the remainder.
         $state['used'] = 10;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(0, BillableItem::count());
+
+        $state['used'] = 20;
         $this->module->usageUpdate($this->server);
 
         $this->assertEqualsWithDelta(3.0, (float) BillableItem::first()->amount, 0.01);
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_fractional_transfer_repeats_raise_one_charge(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.01);
+
+        // 1600 GB plus 64 KiB: the reading that a four-decimal GB counter
+        // used to round down and then compare against full precision.
+        $used = 1600 * 1073741824 + 65536;
+        $this->fakeTransferBytes(1000, fn () => $used);
+
+        for ($i = 0; $i < 5; $i++) {
+            $this->module->usageUpdate($this->server);
+        }
+
+        $this->assertSame(1, BillableItem::count());
+        $this->assertEqualsWithDelta(6.0, (float) BillableItem::first()->amount, 0.01);
+    }
+
+    public function test_a_utc_month_boundary_does_not_rebill_the_same_counter(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.01);
+        $this->fakeTransferBytes(1000, fn () => 1600 * 1073741824);
+
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // The provider has not reset its counter yet, so the same bytes must
+        // not be charged again just because the UTC month changed.
+        $this->travelTo(now('UTC')->addMonthNoOverflow()->startOfMonth()->addHour());
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_a_confirmed_provider_reset_bills_the_old_remainder(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $used = 130 * 1073741824;
+        $this->fakeTransferBytes(100, function () use (&$used) {
+            return $used;
+        });
+
+        // 30 GB over at $0.10 = $3, below the threshold and still pending.
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(0, BillableItem::count());
+
+        // A real provider reset: two low readings settle the old period.
+        $used = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(0, BillableItem::count());
+
+        $used = 20 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(1, BillableItem::count());
+        $this->assertEqualsWithDelta(3.0, (float) BillableItem::first()->amount, 0.01);
+    }
+
+    public function test_a_new_transfer_period_bills_from_its_own_baseline(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $used = 200 * 1073741824;
+        $this->fakeTransferBytes(100, function () use (&$used) {
+            return $used;
+        });
+
+        // 100 GB over at $0.10 = $10.
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // The next period starts after a real UTC month rollover; both lower
+        // readings confirming the reset are observed in the new month.
+        $this->travelTo(now('UTC')->addMonthNoOverflow()->startOfMonth()->addHour());
+        $used = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $used = 20 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        // Below the old period's 200 GB high-water, but the confirmed new
+        // month bills from its own baseline: 50 GB over = $5.
+        $used = 150 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(2, BillableItem::count());
+        $this->assertEqualsWithDelta(5.0, (float) BillableItem::orderByDesc('id')->first()->amount, 0.01);
+    }
+
+    public function test_a_counter_returning_after_a_reset_is_not_billed_twice(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.01);
+
+        $used = 1300 * 1073741824;
+        $this->fakeTransferBytes(1000, function () use (&$used) {
+            return $used;
+        });
+
+        $this->module->usageUpdate($this->server);
+        $used = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $used = 20 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // The counter comes back to its pre-reset value: the floor absorbs
+        // it instead of raising the same charge again.
+        $used = 1300 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_a_rate_change_applies_only_to_new_usage(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.01);
+
+        $used = 1500 * 1073741824;
+        $this->fakeTransferBytes(1000, function () use (&$used) {
+            return $used;
+        });
+
+        // 500 GB over at $0.01 = $5, at the threshold.
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        $this->enableTransferOverage(0.02);
+
+        // The same reading is not re-rated at the new price.
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // New bytes are priced at the new rate: 100 GB = $2, still pending.
+        $used = 1600 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // 300 GB more at $0.02 = $6; with the $2 pending it raises $8.
+        $used = 1900 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(2, BillableItem::count());
+        $this->assertEqualsWithDelta(8.0, (float) BillableItem::orderByDesc('id')->first()->amount, 0.01);
     }
 
     public function test_no_transfer_charge_when_overage_is_off(): void
@@ -2989,8 +4463,8 @@ class LinodeModuleTest extends BaseTestCase
             $data = (array) $this->service->refresh()->module_data;
             $this->assertSame(1, $failed['errors']);
             $this->assertSame(0, BillableItem::count());
-            $this->assertArrayNotHasKey('linode_transfer_seen_gb', $data);
-            $this->assertArrayNotHasKey('linode_transfer_billed_gb', $data);
+            $this->assertArrayNotHasKey('linode_transfer_seen_bytes', $data);
+            $this->assertArrayNotHasKey('linode_transfer_billed_cents', $data);
 
             $retried = $this->module->usageUpdate($this->server);
             $this->assertSame(0, $retried['errors']);
@@ -3274,6 +4748,7 @@ class LinodeModuleTest extends BaseTestCase
     public function test_the_hourly_bookkeeping_is_not_repeated_on_every_page_view(): void
     {
         $this->withInstance(status: 'running');
+        Cache::put('linode_poll_catalog_'.$this->server->id, true, 3300);
 
         $events = 0;
         Http::fake(function ($request) use (&$events) {
@@ -3300,12 +4775,78 @@ class LinodeModuleTest extends BaseTestCase
             return Http::response(['id' => 123, 'status' => 'running', 'specs' => ['disk' => 1024]], 200);
         });
 
-        // Two page views in one hour: the activity is read from the cache
-        // the first call warmed, not fetched again.
+        // Two page views in one hour: the second is served by the short
+        // live-snapshot cache, and the activity is read from the cache the
+        // first call warmed, not fetched again. The catalog is pre-warmed, so
+        // the first call sends 3 usage GETs + events + backups.
         $this->module->snapshot($this->service);
+        $this->module->snapshot($this->service);
+        Http::assertSentCount(5);
+        $this->travel(20)->seconds();
         $this->module->snapshot($this->service);
 
         $this->assertSame(1, $events);
+    }
+
+    public function test_a_failed_hourly_refresh_is_not_marked_complete(): void
+    {
+        $this->withInstance(status: 'running');
+        $instanceOk = false;
+
+        Http::fake(function ($request) use (&$instanceOk) {
+            $url = $request->url();
+
+            if (str_ends_with($url, '/transfer')) {
+                return Http::response(['used' => 0, 'quota' => 1000, 'billable' => 0], 200);
+            }
+            if (str_ends_with($url, '/stats')) {
+                return Http::response(['data' => ['cpu' => []]], 200);
+            }
+            if (str_ends_with($url, '/instances/123')) {
+                return $instanceOk
+                    ? Http::response(['id' => 123, 'status' => 'running', 'specs' => ['disk' => 1024]], 200)
+                    : Http::response([], 500);
+            }
+
+            return Http::response(['data' => [], 'page' => 1, 'pages' => 1], 200);
+        });
+
+        $this->module->snapshot($this->service);
+        $this->assertFalse(Cache::has('linode_poll_'.$this->service->id));
+
+        // The next poll with a working instance read completes it.
+        $instanceOk = true;
+        $this->module->snapshot($this->service);
+        $this->assertTrue(Cache::has('linode_poll_'.$this->service->id));
+    }
+
+    public function test_the_hourly_refresh_does_not_run_twice_when_its_lock_is_held(): void
+    {
+        $this->withInstance(status: 'running');
+
+        $lock = Cache::lock('linode_poll_'.$this->service->id.'.lock', 60);
+        $this->assertTrue($lock->get());
+
+        Http::fake(function ($request) {
+            $url = $request->url();
+            if (str_ends_with($url, '/transfer')) {
+                return Http::response(['used' => 0, 'quota' => 1000, 'billable' => 0], 200);
+            }
+            if (str_ends_with($url, '/stats')) {
+                return Http::response(['data' => ['cpu' => []]], 200);
+            }
+
+            return Http::response(['id' => 123, 'status' => 'running', 'specs' => ['disk' => 1024]], 200);
+        });
+
+        try {
+            $this->module->snapshot($this->service);
+
+            // Only the three usage reads: no events, backups or catalog work.
+            Http::assertSentCount(3);
+        } finally {
+            $lock->release();
+        }
     }
 
     public function test_a_stats_body_without_io_keeps_the_tiles_waiting(): void
@@ -3433,6 +4974,590 @@ class LinodeModuleTest extends BaseTestCase
         $this->assertStringContainsString('vps-block-title">Reverse DNS', $access);
     }
 
+    // ─────────────────────────── package change pending marker ───────────────────────────
+
+    public function test_change_package_failure_keeps_the_pending_marker_and_logs(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-nanode-1']);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-nanode-1', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/resize' => Http::response([], 200),
+            'api.linode.com/v4/linode/instances/123/backups/enable' => Http::response([], 500),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-4', 'linode_backups' => '1'],
+        ]);
+
+        $this->assertFalse($result['success']);
+        $data = $this->service->refresh()->module_data;
+        $marker = $data['linode_package_change_pending'] ?? null;
+        $this->assertIsArray($marker);
+        $this->assertSame('g6-standard-4', $marker['target_type']);
+        $this->assertTrue($marker['backups_intent']);
+        $this->assertContains('resize', $marker['steps']);
+        // The completed step was persisted and the failed one is attempted.
+        $this->assertSame('g6-standard-4', $data['linode_type']);
+
+        $entry = ModuleLog::where('service_id', $this->service->id)
+            ->where('action', 'changePackage')
+            ->orderByDesc('id')
+            ->first();
+        $this->assertNotNull($entry);
+        $this->assertFalse((bool) (json_decode((string) $entry->response, true)['ok'] ?? true));
+    }
+
+    public function test_change_package_success_clears_the_pending_marker(): void
+    {
+        $this->withInstance(status: 'running', data: ['linode_type' => 'g6-nanode-1']);
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-nanode-1', 'status' => 'running',
+                'backups' => ['enabled' => false],
+            ], 200),
+            'api.linode.com/v4/linode/instances/123/resize' => Http::response([], 200),
+        ]);
+
+        $result = $this->module->changePackage($this->service, [
+            'config_options' => ['package_name' => 'g6-standard-4'],
+        ]);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertArrayNotHasKey('linode_package_change_pending', $this->service->refresh()->module_data);
+    }
+
+    public function test_a_completed_upgrade_with_a_marker_writes_a_reconciliation_alert(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_package_change_pending' => ['target_type' => 'g6-standard-4', 'steps' => ['resize']],
+        ]);
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $this->service->product_id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        $upgrade->update(['status' => 'completed']);
+
+        $entry = ModuleLog::where('service_id', $this->service->id)
+            ->where('action', 'changePackageReconcile')
+            ->first();
+        $this->assertNotNull($entry);
+        $this->assertSame((string) $upgrade->id, (string) (json_decode((string) $entry->request, true)['upgrade_id'] ?? ''));
+    }
+
+    public function test_a_completed_upgrade_without_a_marker_is_not_flagged(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $this->withInstance(status: 'running');
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $this->service->product_id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        $upgrade->update(['status' => 'completed']);
+
+        $this->assertSame(0, ModuleLog::where('action', 'changePackageReconcile')->count());
+    }
+
+    public function test_completed_upgrade_reconciliation_skips_non_linode_services(): void
+    {
+        require dirname(__DIR__).'/hooks.php';
+        app(\App\Services\Module\ModuleRegistry::class)->registerServer('linode', LinodeModule::class);
+
+        $this->withInstance(status: 'running', data: [
+            'linode_package_change_pending' => ['target_type' => 'g6-standard-4'],
+        ]);
+        $this->service->product->update(['server_type' => 'proxmox']);
+        $this->service->server->update(['type' => 'proxmox']);
+        $upgrade = Upgrade::create([
+            'client_id' => $this->service->client_id,
+            'type' => 'product',
+            'rel_id' => $this->service->id,
+            'original_value' => (string) $this->service->product_id,
+            'new_value' => (string) $this->service->product_id,
+            'amount' => 5.0,
+            'status' => 'pending',
+        ]);
+
+        $upgrade->update(['status' => 'completed']);
+
+        $this->assertSame(0, ModuleLog::where('action', 'changePackageReconcile')->count());
+    }
+
+    public function test_server_retry_package_change_is_idempotent_when_steps_already_applied(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_type' => 'g6-standard-4',
+            'linode_backups_enabled' => true,
+            'linode_private_ipv4' => '192.168.130.10',
+            'linode_package_change_pending' => [
+                'target_type' => 'g6-standard-4',
+                'backups_intent' => true,
+                'private_ip_intent' => true,
+                'image_target' => '',
+                'steps' => ['resize', 'backups', 'private_ipv4'],
+            ],
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123' => Http::response([
+                'id' => 123, 'type' => 'g6-standard-4', 'status' => 'running',
+                'backups' => ['enabled' => true], 'image' => 'linode/ubuntu24.04',
+            ], 200),
+        ]);
+
+        $result = $this->module->serverRetryPackageChange($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertStringContainsString('Nothing on the server needed changing.', $result['message']);
+        Http::assertNotSent(fn ($request) => in_array($request->method(), ['POST', 'DELETE'], true));
+        $this->assertArrayNotHasKey('linode_package_change_pending', $this->service->refresh()->module_data);
+    }
+
+    public function test_server_retry_package_change_refuses_without_a_marker(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        Http::fake();
+
+        $result = $this->module->serverRetryPackageChange($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('NO_PENDING_CHANGE', $result['error_code']);
+        Http::assertNothingSent();
+    }
+
+    public function test_server_retry_package_change_needs_the_typed_confirmation(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_package_change_pending' => ['target_type' => 'g6-standard-4'],
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'not-the-hostname']
+        ));
+
+        Http::fake();
+
+        $result = $this->module->serverRetryPackageChange($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_MISMATCH', $result['error_code']);
+        Http::assertNothingSent();
+    }
+
+    // ─────────────────────────── transfer billing corroboration ───────────────────────────
+
+    public function test_transfer_reset_corroborated_by_a_billable_drop_is_not_flagged(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $state = ['used' => 1600 * 1073741824, 'billable' => 600];
+        $this->fakeTransferState($state);
+
+        $firstMonth = now('UTC')->startOfMonth()->subMonth()->addDays(5);
+        $this->travelTo($firstMonth);
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, BillableItem::count());
+
+        // The counter drops but the provider's billable stays put until the
+        // confirming reading, whose drop corroborates the inferred reset.
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(2));
+        $state['used'] = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $state['used'] = 20 * 1073741824;
+        $state['billable'] = 0;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(0, ModuleLog::where('action', 'transferBillingReconcile')->count());
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_transfer_reset_without_a_billable_drop_is_logged_but_not_billed_again(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $state = ['used' => 1600 * 1073741824, 'billable' => 600];
+        $this->fakeTransferState($state);
+
+        $firstMonth = now('UTC')->startOfMonth()->subMonth()->addDays(5);
+        $this->travelTo($firstMonth);
+        $this->module->usageUpdate($this->server);
+
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(2));
+        $state['used'] = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $state['used'] = 20 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        $entry = ModuleLog::where('action', 'transferBillingReconcile')->first();
+        $this->assertNotNull($entry);
+        $this->assertSame('billable_does_not_corroborate', (json_decode((string) $entry->response, true)['flag'] ?? ''));
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_a_billable_drop_without_a_reset_is_flagged(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $state = ['used' => 1600 * 1073741824, 'billable' => 600];
+        $this->fakeTransferState($state);
+
+        $this->module->usageUpdate($this->server);
+
+        // Same month, low reading: a candidate only, and with the provider's
+        // billable dropping ahead of the ledger this is flagged.
+        $state['used'] = 10 * 1073741824;
+        $state['billable'] = 0;
+        $this->module->usageUpdate($this->server);
+
+        $this->assertSame(1, ModuleLog::where('action', 'transferBillingReconcile')->count());
+        $this->assertSame(1, BillableItem::count());
+    }
+
+    public function test_a_disagreement_is_reported_once_until_the_readings_agree_again(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+
+        $state = ['used' => 1600 * 1073741824, 'billable' => 600];
+        $this->fakeTransferState($state);
+
+        $firstMonth = now('UTC')->startOfMonth()->subMonth()->addDays(5);
+        $this->travelTo($firstMonth);
+        $this->module->usageUpdate($this->server);
+
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(2));
+        $state['used'] = 10 * 1073741824;
+        $this->module->usageUpdate($this->server);
+
+        // The confirmed rollover with an unchanged billable reading is the
+        // first disagreement: one row, and the one-shot flag is set.
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(4));
+        $state['used'] = 20 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, ModuleLog::where('action', 'transferBillingReconcile')->count());
+
+        // The next poll still disagrees: the flag throttles the reporting.
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(6));
+        $state['used'] = 30 * 1073741824;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, ModuleLog::where('action', 'transferBillingReconcile')->count());
+
+        // A rise (no drop, no reset) agrees: the flag clears silently.
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(8));
+        $state['billable'] = 700;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(1, ModuleLog::where('action', 'transferBillingReconcile')->count());
+        $data = $this->service->fresh()->module_data;
+        $this->assertArrayNotHasKey('linode_transfer_reconcile_flag', is_array($data) ? $data : []);
+
+        // A fresh drop without a reset is a new disagreement: reported once more.
+        $this->travelTo($firstMonth->copy()->addMonth()->addDays(10));
+        $state['billable'] = 300;
+        $this->module->usageUpdate($this->server);
+        $this->assertSame(2, ModuleLog::where('action', 'transferBillingReconcile')->count());
+    }
+
+    public function test_legacy_rate_recovery_reads_only_this_services_own_charges(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+        $label = $this->service->domain ?: '#'.$this->service->id;
+
+        // A sibling service of the same client was billed at a different rate;
+        // this service's own charge history says $0.2/GB and wins.
+        BillableItem::create([
+            'client_id' => $this->service->client_id,
+            'description' => 'Transfer overage: 300 GB @ $0.15/GB - otherserver.example.com',
+            'amount' => 45,
+            'due_date' => now()->toDateString(),
+        ]);
+        BillableItem::create([
+            'client_id' => $this->service->client_id,
+            'description' => 'Transfer overage: 50 GB @ $0.2/GB - '.$label,
+            'amount' => 10,
+            'due_date' => now()->toDateString(),
+        ]);
+        $this->service->fresh()->update(['module_data' => $this->service->module_data + [
+            'linode_transfer_seen_gb' => 1200,
+            'linode_transfer_billed_gb' => 0,
+        ]]);
+
+        $state = ['used' => 1200 * 1073741824, 'billable' => 200];
+        $this->fakeTransferState($state);
+        $this->module->usageUpdate($this->server);
+
+        $charged = BillableItem::where('description', 'like', '%@ $0.2/GB%')->exists();
+        $this->assertTrue($charged, 'Expected the recovered own-service rate of $0.2/GB to be used.');
+        $this->assertSame(0, BillableItem::where('description', 'like', '%@ $0.15/GB%')->where('description', 'like', '%web01.example.com%')->count());
+    }
+
+    public function test_legacy_rate_recovery_ignores_a_siblings_charges(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->enableTransferOverage(0.10);
+        $label = $this->service->domain ?: '#'.$this->service->id;
+
+        // Only the sibling service's charges exist: no rate can be recovered
+        // for this service, so the current product rate applies.
+        BillableItem::create([
+            'client_id' => $this->service->client_id,
+            'description' => 'Transfer overage: 300 GB @ $0.15/GB - otherserver.example.com',
+            'amount' => 45,
+            'due_date' => now()->toDateString(),
+        ]);
+        $this->service->fresh()->update(['module_data' => $this->service->module_data + [
+            'linode_transfer_seen_gb' => 1200,
+            'linode_transfer_billed_gb' => 0,
+        ]]);
+
+        $state = ['used' => 1200 * 1073741824, 'billable' => 200];
+        $this->fakeTransferState($state);
+        $this->module->usageUpdate($this->server);
+
+        $this->assertTrue(BillableItem::where('description', 'like', '%@ $0.1/GB%')->exists(), 'Expected the fallback product rate of $0.1/GB.');
+        $this->assertFalse(
+            BillableItem::where('description', 'like', '%@ $0.15/GB% - '.$label)->exists(),
+            'The sibling rate must not be recovered for this service.'
+        );
+    }
+
+    // ─────────────────────────── transfer re-baseline ───────────────────────────
+
+    public function test_server_rebaseline_transfer_reanchors_the_ledger(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_transfer_seen_bytes' => 2000 * 1073741824,
+            'linode_transfer_pending_cents' => 700,
+            'linode_transfer_billed_cents' => 500,
+            'linode_transfer_pending_rates' => ['0.1' => 700],
+            'linode_transfer_reset_floor_bytes' => 1500 * 1073741824,
+            'linode_transfer_reset_candidate_bytes' => 10 * 1073741824,
+            'linode_transfer_high_water_month' => '2026-11',
+            'linode_transfer_reset_candidate_month' => '2026-12',
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123/transfer' => Http::response([
+                'used' => 800 * 1073741824,
+                'quota' => 1000,
+                'billable' => 0,
+            ], 200),
+        ]);
+
+        $result = $this->module->serverRebaselineTransfer($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $data = $this->service->refresh()->module_data;
+        $this->assertSame(800 * 1073741824, $data['linode_transfer_seen_bytes']);
+        $this->assertSame(0, $data['linode_transfer_pending_cents']);
+        $this->assertSame(500, $data['linode_transfer_billed_cents']);
+        $this->assertArrayNotHasKey('linode_transfer_reset_floor_bytes', $data);
+        $this->assertArrayNotHasKey('linode_transfer_reset_candidate_bytes', $data);
+        $this->assertArrayNotHasKey('linode_transfer_reset_candidate_month', $data);
+        $this->assertArrayNotHasKey('linode_transfer_pending_rates', $data);
+        $this->assertSame(now('UTC')->format('Y-m'), $data['linode_transfer_high_water_month']);
+        $this->assertNotNull(ModuleLog::where('action', 'serverRebaselineTransfer')->first());
+    }
+
+    public function test_server_rebaseline_transfer_uses_module_data_from_the_locked_row(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_transfer_billed_cents' => 500,
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        // Keep the action's Service instance stale while a different writer
+        // updates the persisted ledger before the row is locked.
+        $persisted = Service::query()->findOrFail($this->service->id);
+        $data = $persisted->module_data;
+        $data['linode_transfer_billed_cents'] = 900;
+        $persisted->forceFill(['module_data' => $data])->save();
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123/transfer' => Http::response([
+                'used' => 800 * 1073741824,
+                'quota' => 1000,
+                'billable' => 0,
+            ], 200),
+        ]);
+
+        $result = $this->module->serverRebaselineTransfer($this->service);
+
+        $this->assertTrue($result['success'], $result['message']);
+        $this->assertSame(900, $this->service->fresh()->module_data['linode_transfer_billed_cents']);
+    }
+
+    public function test_server_rebaseline_transfer_fails_if_the_service_row_disappears(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_transfer_billed_cents' => 500,
+        ]);
+        $serviceId = $this->service->id;
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$serviceId,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        Http::fake(function () use ($serviceId) {
+            Service::query()->whereKey($serviceId)->delete();
+
+            return Http::response([
+                'used' => 800 * 1073741824,
+                'quota' => 1000,
+                'billable' => 0,
+            ], 200);
+        });
+
+        $result = $this->module->serverRebaselineTransfer($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('SERVICE_NOT_FOUND', $result['error_code']);
+    }
+
+    public function test_server_rebaseline_transfer_refuses_when_the_provider_read_fails(): void
+    {
+        $this->withInstance(status: 'running', data: [
+            'linode_transfer_seen_bytes' => 2000 * 1073741824,
+        ]);
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'web01.example.com']
+        ));
+
+        Http::fake([
+            'api.linode.com/v4/linode/instances/123/transfer' => Http::response([], 500),
+        ]);
+
+        $result = $this->module->serverRebaselineTransfer($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame(2000 * 1073741824, $this->service->refresh()->module_data['linode_transfer_seen_bytes']);
+    }
+
+    public function test_server_rebaseline_transfer_needs_the_typed_confirmation(): void
+    {
+        $this->withInstance(status: 'running');
+        $this->app->instance('request', \Illuminate\Http\Request::create(
+            '/admin/services/'.$this->service->id,
+            'POST',
+            ['confirm' => 'not-the-hostname']
+        ));
+
+        Http::fake();
+
+        $result = $this->module->serverRebaselineTransfer($this->service);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('CONFIRM_MISMATCH', $result['error_code']);
+        Http::assertNothingSent();
+    }
+
+    // ─────────────────────────── store specs warm ───────────────────────────
+
+    public function test_hourly_warm_populates_the_store_specs_cache(): void
+    {
+        Cache::forget('linode_store_specs_v1');
+        Cache::forget('linode_store_last_specs_v1');
+
+        $this->withInstance(status: 'running');
+
+        Http::fake(function ($request) {
+            $url = $request->url();
+            if (str_contains($url, '/linode/types')) {
+                return Http::response([
+                    'data' => [['id' => 'g6-standard-2', 'vcpus' => 2, 'memory' => 4096, 'disk' => 81920, 'transfer' => 4000]],
+                    'page' => 1, 'pages' => 1, 'results' => 1,
+                ], 200);
+            }
+            if (str_ends_with($url, '/transfer')) {
+                return Http::response(['used' => 0, 'quota' => 1000, 'billable' => 0], 200);
+            }
+            if (str_ends_with($url, '/stats')) {
+                return Http::response(['data' => ['cpu' => []]], 200);
+            }
+
+            return Http::response([
+                'data' => [['id' => 123, 'label' => 'web01', 'status' => 'running', 'ipv4' => ['203.0.113.42'], 'specs' => ['disk' => 1024, 'transfer' => 1000]]],
+                'page' => 1, 'pages' => 1, 'results' => 1,
+            ], 200);
+        });
+
+        $this->module->snapshot($this->service);
+
+        $this->assertTrue(Cache::has('linode_store_specs_v1'));
+        $specs = Cache::get('linode_store_specs_v1');
+        $this->assertSame(4096, $specs['g6-standard-2']['memory']);
+    }
+
+    public function test_after_a_warm_a_storefront_catalogue_performs_no_http(): void
+    {
+        Cache::forget('linode_store_specs_v1');
+        Cache::forget('linode_store_last_specs_v1');
+
+        $product = $this->service->product;
+        $product->group->update(['hidden' => false]);
+        $product->update(['config_options' => ['package_name' => 'g6-standard-2']]);
+
+        Http::fake(['*/linode/types*' => Http::response(['data' => [[
+            'id' => 'g6-standard-2', 'vcpus' => 2, 'memory' => 4096, 'disk' => 81920, 'transfer' => 4000,
+        ]]])]);
+
+        \Modules\Servers\Linode\StorePlans::warm();
+        $this->assertTrue(Cache::has('linode_store_specs_v1'));
+
+        Http::fake();
+        $cards = \Modules\Servers\Linode\StorePlans::cards();
+        Http::assertNothingSent();
+        $this->assertContains('4 GB RAM', array_column($cards[route('client.store.configure', $product, false)]['rows'], 1));
+    }
+
     // ─────────────────────────── helpers ───────────────────────────
 
     /**
@@ -3482,6 +5607,66 @@ class LinodeModuleTest extends BaseTestCase
                 'page' => 1, 'pages' => 1, 'results' => 1,
             ], 200);
         });
+    }
+
+    /** The same, with an exact byte reading that a test can change between polls. */
+    private function fakeTransferBytes(int $quotaGb, callable $usedBytes): void
+    {
+        Http::fake(function ($request) use ($quotaGb, $usedBytes) {
+            if (str_contains($request->url(), '/transfer')) {
+                $used = (int) $usedBytes();
+
+                return Http::response([
+                    'used' => $used,
+                    'quota' => $quotaGb,
+                    'billable' => max(0, (int) floor($used / 1073741824) - $quotaGb),
+                ], 200);
+            }
+
+            return Http::response([
+                'data' => [['id' => 123, 'label' => 'web01', 'status' => 'running', 'ipv4' => ['203.0.113.42'], 'specs' => ['disk' => 1024, 'transfer' => $quotaGb]]],
+                'page' => 1, 'pages' => 1, 'results' => 1,
+            ], 200);
+        });
+    }
+
+    /**
+     * A transfer reading whose used bytes and provider-billable GB a test can
+     * move independently between polls, plus the instance listing.
+     *
+     * @param  array{used: int, billable: int}  $state
+     */
+    private function fakeTransferState(array &$state): void
+    {
+        Http::fake(function ($request) use (&$state) {
+            $url = $request->url();
+            if (str_contains($url, '/transfer')) {
+                return Http::response([
+                    'used' => $state['used'],
+                    'quota' => 1000,
+                    'billable' => $state['billable'],
+                ], 200);
+            }
+            if (str_ends_with($url, '/stats')) {
+                return Http::response(['data' => ['cpu' => []]], 200);
+            }
+
+            return Http::response([
+                'data' => [['id' => 123, 'label' => 'web01', 'status' => 'running', 'ipv4' => ['203.0.113.42'], 'specs' => ['disk' => 1024, 'transfer' => 1000]]],
+                'page' => 1, 'pages' => 1, 'results' => 1,
+            ], 200);
+        });
+    }
+
+    /** Turn the module's own transfer overage on for the service's product. */
+    private function enableTransferOverage(float $rateGb): void
+    {
+        $this->service->product->update(['config_options' => [
+            'package_name' => 'g6-standard-2',
+            'linode_overage_enabled' => 1,
+            'linode_egress_cost_gb' => $rateGb,
+            'linode_egress_markup_gb' => 0,
+        ]]);
     }
 
     /**
@@ -3565,6 +5750,24 @@ class LinodeModuleTest extends BaseTestCase
 
             return Http::response(['data' => $rows, 'page' => 1, 'pages' => 1, 'results' => count($rows)], 200);
         });
+    }
+
+    /**
+     * @return array{0: ConfigOption, 1: ConfigOptionSub, 2: ConfigOptionSub}
+     */
+    private function backupsOptionsFor(Product $product): array
+    {
+        $group = ConfigOptionGroup::create(['name' => 'Same-product options']);
+        $product->configOptionGroups()->attach($group->id);
+        $option = ConfigOption::create([
+            'group_id' => $group->id,
+            'option_name' => 'linode_backups|Backups',
+            'option_type' => 'dropdown',
+        ]);
+        $on = ConfigOptionSub::create(['config_id' => $option->id, 'option_name' => '1|Enable backups', 'sort_order' => 1]);
+        $off = ConfigOptionSub::create(['config_id' => $option->id, 'option_name' => '0|No backups', 'sort_order' => 2]);
+
+        return [$option, $on, $off];
     }
 
     private function withInstance(int $id = 123, ?string $status = null, array $data = []): void

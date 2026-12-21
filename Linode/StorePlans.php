@@ -6,6 +6,7 @@ use App\Models\Currency;
 use App\Models\Product;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 /** Public plan limits only. No provider credentials or wholesale prices in the storefront. */
 final class StorePlans
@@ -79,32 +80,97 @@ final class StorePlans
 
     private static function catalogue(): array
     {
-        // One public catalogue shared by all plans. Back off on errors and
-        // retain the last successful response across temporary outages.
-        return Cache::remember('linode_store_specs_v1', now()->addMinutes(10), function () {
-            try {
-                $response = Http::acceptJson()->timeout(3)->get(LinodeClient::BASE_URL.'/linode/types', ['page_size' => 500]);
-                $data = $response->successful() ? $response->json('data') : [];
-                $plans = [];
-                foreach (is_array($data) ? $data : [] as $type) {
-                    if (empty($type['id'])) {
-                        continue;
-                    }
-                    $plans[$type['id']] = array_intersect_key($type, array_flip([
-                        'vcpus', 'memory', 'disk', 'network_in', 'network_out', 'transfer',
-                    ]));
-                }
-                if ($plans) {
-                    Cache::put('linode_store_last_specs_v1', $plans, now()->addDays(7));
+        // One public catalogue shared by all plans. A successful response is
+        // cached; a failure is never cached as success. The lock is
+        // non-blocking: a concurrent cold miss uses the last good specs
+        // instead of stampeding the public API from unauthenticated requests.
+        $key = 'linode_store_specs_v1';
+        $cached = Cache::get($key);
+        if (is_array($cached)) {
+            return $cached;
+        }
 
-                    return $plans;
-                }
-            } catch (\Illuminate\Http\Client\ConnectionException) {
-                // The store and order links must remain usable offline.
+        try {
+            $lock = Cache::lock($key.'_lock', 10);
+            if (! $lock->get()) {
+                return Cache::get('linode_store_last_specs_v1', []);
             }
+        } catch (\Throwable) {
+            // A cache store without lock support keeps the old best effort.
+            $lock = null;
+        }
+
+        try {
+            self::fetchIntoStoreCache();
 
             return Cache::get('linode_store_last_specs_v1', []);
-        });
+        } finally {
+            $lock?->release();
+        }
+    }
+
+    /**
+     * The bounded provider fetch plus cache writes the catalogue's lock-winning
+     * path performs. Shared with the hourly warm so the two cannot drift.
+     */
+    private static function fetchIntoStoreCache(): void
+    {
+        // Another request may have filled the cache while we waited.
+        $key = 'linode_store_specs_v1';
+        if (is_array(Cache::get($key))) {
+            return;
+        }
+
+        try {
+            $response = Http::acceptJson()->timeout(3)->get(LinodeClient::BASE_URL.'/linode/types', ['page_size' => 500]);
+            $data = $response->successful() ? $response->json('data') : [];
+            $plans = [];
+            foreach (is_array($data) ? $data : [] as $type) {
+                if (empty($type['id'])) {
+                    continue;
+                }
+                $plans[$type['id']] = array_intersect_key($type, array_flip([
+                    'vcpus', 'memory', 'disk', 'network_in', 'network_out', 'transfer',
+                ]));
+            }
+            if ($plans) {
+                Cache::put($key, $plans, now()->addMinutes(10));
+                Cache::put('linode_store_last_specs_v1', $plans, now()->addDays(7));
+            }
+        } catch (\Illuminate\Http\Client\ConnectionException) {
+            // The store and order links must remain usable offline.
+        }
+    }
+
+    /**
+     * Hourly warm used by the module's bookkeeping. Skips while the store
+     * specs are still fresh, otherwise performs the same bounded fetch and
+     * cache writes as the storefront and never throws into the hourly work.
+     */
+    public static function warm(): void
+    {
+        if (is_array(Cache::get('linode_store_specs_v1'))) {
+            return;
+        }
+
+        $key = 'linode_store_specs_v1';
+        try {
+            $lock = Cache::lock($key.'_lock', 10);
+            if (! $lock->get()) {
+                return;
+            }
+        } catch (\Throwable) {
+            // A cache store without lock support keeps the old best effort.
+            $lock = null;
+        }
+
+        try {
+            self::fetchIntoStoreCache();
+        } catch (\Throwable $e) {
+            Log::warning('Linode store catalogue warm failed', ['reason' => $e->getMessage()]);
+        } finally {
+            $lock?->release();
+        }
     }
 
     public static function configuredInboundGbps(array $cfg): ?float

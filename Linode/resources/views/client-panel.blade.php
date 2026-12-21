@@ -38,9 +38,10 @@
     $bandwidth = is_array($bandwidth ?? null) ? $bandwidth : null;
 
     // Tabs are whole pages of their own: the service page reloads with
-    // ?vps_section=<key> and only that tab is drawn. Modules cannot add
-    // client routes, so this is how a module offers sub-pages. The old
-    // section names stay as aliases so existing links keep working.
+    // ?vps_section=<key> and only that tab is drawn. The web console posts to
+    // its own module route; the other sections stay query-string pages so
+    // they need no route each. The old section names stay as aliases so
+    // existing links keep working.
     $tabs = [
         'overview' => 'Overview',
         'console' => 'Web console',
@@ -382,6 +383,10 @@
     .vps-term-error{color:#fca5a5}
     .vps-term-cmd{color:#93c5fd}
     .vps-term-form{display:flex;align-items:center;gap:8px;border-top:1px solid rgba(148,163,184,.25);padding-top:8px}
+    .vps-term-hostkey{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid rgba(245,158,11,.45);border-radius:8px;background:rgba(245,158,11,.08)}
+    .vps-term-hostkey[hidden]{display:none}
+    #vps-panel .vps-term-hostkey .btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;width:auto!important;height:30px!important;min-height:30px!important;box-sizing:border-box!important;align-self:flex-start!important;padding:4px 12px!important;border-radius:7px!important;font-size:12.5px!important;line-height:19px!important;font-weight:600!important;box-shadow:none!important}
+    .vps-term-hostkey .vps-term-hostkey-fp{overflow-wrap:anywhere}
     #vps-panel .vps-term-form > .btn-default{display:inline-flex!important;align-items:center!important;justify-content:center!important;width:auto!important;height:33px!important;min-height:33px!important;box-sizing:border-box!important;flex:0 0 auto!important;padding:6px 12px!important;border-radius:7px!important;font-size:12.5px!important;line-height:19px!important;font-weight:600!important;box-shadow:none!important}
     .vps-term-prompt{color:#4ade80;flex:0 0 auto}
     .vps-term-input{flex:1;min-width:0;background:transparent;border:0;outline:0;color:inherit;font:inherit;padding:2px 0}
@@ -632,6 +637,11 @@
             <div class="vps-term-out" data-vps-console-out aria-live="polite">
                 <div class="vps-term-line vps-term-muted vps-term-placeholder">Not connected yet. Type a command and press Enter, or press Connect.</div>
             </div>
+            <div class="vps-term-hostkey" data-vps-console-hostkey hidden>
+                <div class="vps-term-line vps-term-error">This server's SSH host key has not been seen before. Confirm the fingerprint to trust this server for future connections.</div>
+                <div class="vps-term-line vps-term-muted">Fingerprint (SHA-256): <strong class="vps-term-hostkey-fp" data-vps-console-fingerprint></strong></div>
+                <button type="button" class="btn btn-default btn-sm" data-vps-console-confirm>Confirm and connect</button>
+            </div>
             <form class="vps-term-form" data-vps-console-form>
                 <span class="vps-term-prompt" data-vps-console-prompt>$</span>
                 <input type="text" class="vps-term-input" data-vps-console-input autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type a command and press Enter" aria-label="Console command">
@@ -870,6 +880,18 @@
                 @csrf
                 <button type="submit" class="btn btn-danger btn-sm">Boot into rescue mode</button>
                 <span class="text-muted text-sm" style="flex:1 1 220px;">Starts a recovery environment with the disks attached. A normal reboot returns to the installed system.</span>
+            </form>
+        </div>
+        @endif
+
+        @if(isset($actions['serverResetSshHostKey']))
+        <div class="vps-block">
+            <div class="vps-block-title">SSH host key</div>
+            <form method="POST" action="{{ route('client.services.module-function', [$service, 'serverResetSshHostKey']) }}" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                @csrf
+                <span class="text-muted text-sm" style="flex-basis:100%;">Clear the saved SSH host key of this server. The next console connection will ask you to confirm the server's key before connecting.</span>
+                <input type="text" name="confirm" placeholder="Type {{ $confirmWord }} to confirm" class="form-control" style="max-width:260px;" required>
+                <button type="submit" class="btn btn-danger btn-sm">Reset saved SSH host key</button>
             </form>
         </div>
         @endif
@@ -1129,6 +1151,9 @@ function pnlcsCopy(button) {
     var input = root.querySelector('[data-vps-console-input]');
     var promptLine = root.querySelector('[data-vps-console-prompt]');
     var connectButton = root.querySelector('[data-vps-console-connect]');
+    var hostkey = root.querySelector('[data-vps-console-hostkey]');
+    var fingerprintEl = root.querySelector('[data-vps-console-fingerprint]');
+    var confirmButton = root.querySelector('[data-vps-console-confirm]');
     var url = root.getAttribute('data-shell-url');
     var meta = document.querySelector('meta[name="csrf-token"]');
     var token = root.getAttribute('data-token') || (meta && meta.getAttribute('content')) || '';
@@ -1136,6 +1161,7 @@ function pnlcsCopy(button) {
     var prompt = '$ ';
     var connected = false;
     var busy = false;
+    var pendingCommand = null;
     function write(text, cls) {
         var line = document.createElement('div');
         line.className = 'vps-term-line' + (cls ? ' ' + cls : '');
@@ -1151,7 +1177,16 @@ function pnlcsCopy(button) {
         prompt = value || '$ ';
         if (promptLine) { promptLine.textContent = prompt; }
     }
-    function request(command) {
+    function showHostkey(fingerprint) {
+        if (fingerprintEl) { fingerprintEl.textContent = fingerprint || ''; }
+        if (hostkey) { hostkey.hidden = false; }
+    }
+    function hideHostkey() {
+        if (hostkey) { hostkey.hidden = true; }
+    }
+    function request(command, confirmKey) {
+        var body = { command: command, cwd: cwd };
+        if (confirmKey) { body.confirm_host_key = true; }
         return window.fetch(url, {
             method: 'POST',
             credentials: 'same-origin',
@@ -1161,7 +1196,7 @@ function pnlcsCopy(button) {
                 'X-Requested-With': 'XMLHttpRequest',
                 'X-CSRF-TOKEN': token
             },
-            body: JSON.stringify({ command: command, cwd: cwd })
+            body: JSON.stringify(body)
         }).then(function (response) {
             return response.json().catch(function () { return null; });
         }).then(function (data) {
@@ -1185,12 +1220,49 @@ function pnlcsCopy(button) {
                 if (input) { input.focus(); }
                 return true;
             }
+            if (data && data.confirmation_required) {
+                // First use: the server's key is untrusted, so the customer
+                // must confirm the fingerprint before it is pinned.
+                showHostkey(data.fingerprint || '');
+                if (connectButton) { connectButton.disabled = false; }
+                return false;
+            }
             if (connectButton) { connectButton.disabled = false; }
             write((data && data.message) || 'The console could not connect.', 'vps-term-error');
             return false;
         }).catch(function () {
             busy = false;
             if (connectButton) { connectButton.disabled = false; }
+            write('The console could not be reached. Check your connection and try again.', 'vps-term-error');
+            return false;
+        });
+    }
+    function confirmHostKey() {
+        if (busy) { return Promise.resolve(false); }
+        busy = true;
+        if (confirmButton) { confirmButton.disabled = true; }
+        return request('', true).then(function (data) {
+            busy = false;
+            if (confirmButton) { confirmButton.disabled = false; }
+            if (data && data.ok) {
+                connected = true;
+                hideHostkey();
+                dropPlaceholder();
+                write(data.message || 'Connected.', 'vps-term-muted');
+                if (data.cwd) { cwd = data.cwd; }
+                setPrompt(data.prompt || prompt);
+                if (connectButton) { connectButton.textContent = 'Connected'; connectButton.disabled = true; }
+                var pending = pendingCommand;
+                pendingCommand = null;
+                if (input) { input.focus(); }
+                if (pending) { run(pending); }
+                return true;
+            }
+            write((data && data.message) || 'The connection could not be confirmed.', 'vps-term-error');
+            return false;
+        }).catch(function () {
+            busy = false;
+            if (confirmButton) { confirmButton.disabled = false; }
             write('The console could not be reached. Check your connection and try again.', 'vps-term-error');
             return false;
         });
@@ -1223,8 +1295,14 @@ function pnlcsCopy(button) {
             write(prompt + command, 'vps-term-cmd');
             dropPlaceholder();
             if (!connected) {
+                pendingCommand = command;
                 connect().then(function (ok) {
-                    if (ok) { run(command); } else if (input) { input.value = command; }
+                    if (ok) {
+                        pendingCommand = null;
+                        run(command);
+                    } else if (input) {
+                        input.value = command;
+                    }
                 });
             } else {
                 run(command);
@@ -1233,6 +1311,9 @@ function pnlcsCopy(button) {
     }
     if (connectButton) {
         connectButton.addEventListener('click', function () { connect(); });
+    }
+    if (confirmButton) {
+        confirmButton.addEventListener('click', function () { confirmHostKey(); });
     }
 })();
 // Reinstall: the OS-type cloud drives one version select per family.

@@ -25,6 +25,7 @@ use App\Models\Product;
 use App\Models\Server;
 use App\Models\Service;
 use App\Models\ServiceUsageMetric;
+use App\Models\Upgrade;
 use App\Services\Module\ModuleUsage;
 use App\Support\Module\ModuleManifest;
 use App\Support\Module\ModuleResult;
@@ -69,10 +70,10 @@ final class LinodeModule extends AbstractServerModule implements
     private const IMAGE_KEYS = ['linode_image', 'image', 'os', 'template'];
 
     /** Linode statuses that count as "the customer can boot it". */
-    private const OFFLINE_STATUSES = ['offline', 'stopped', 'shutting_down', 'billing_suspension'];
+    private const OFFLINE_STATUSES = ['offline', 'stopped', 'billing_suspension'];
 
-    /** Linode statuses that count as "on its way to running". */
-    private const BUSY_STATUSES = ['provisioning', 'booting', 'rebooting', 'migrating', 'rebuilding', 'cloning', 'restoring', 'snapshotting', 'busy', 'deleting'];
+    /** Transitional states must not offer conflicting power actions. */
+    private const BUSY_STATUSES = ['shutting_down', 'provisioning', 'booting', 'rebooting', 'migrating', 'rebuilding', 'cloning', 'restoring', 'snapshotting', 'busy', 'deleting'];
 
     /**
      * Checkout custom fields the Linode product page can create: the input
@@ -117,12 +118,9 @@ final class LinodeModule extends AbstractServerModule implements
      * password reset only while the instance is offline; a running instance
      * is stopped for the change and started again afterwards.
      */
-    private const PASSWORD_SHUTDOWN_TIMEOUT = 45;
+    private const PASSWORD_SHUTDOWN_TIMEOUT = 8;
 
     private const PASSWORD_POLL_SECONDS = 2;
-
-    /** Account-wide limits for a private IPv4 address allocation. */
-    private const PRIVATE_IPV4_LIMIT = 1;
 
     /**
      * Module log actions that change whether an instance runs in rescue
@@ -131,6 +129,36 @@ final class LinodeModule extends AbstractServerModule implements
      * existed.
      */
     private const RESCUE_STATE_ACTIONS = ['create', 'serverRescue', 'reboot', 'shutdown', 'boot', 'serverPasswordShutdown', 'serverPasswordBoot', 'serverRestore', 'serverRebuild', 'suspend', 'unsuspend', 'terminate'];
+
+    /** Merge only the caller's delta. A long provider request may span several other writes. */
+    protected function setModuleData(Service $service, array $data): void
+    {
+        DB::transaction(function () use ($service, $data): void {
+            $locked = Service::query()->lockForUpdate()->findOrFail($service->getKey());
+            parent::setModuleData($locked, $data);
+            $service->module_data = $locked->module_data;
+            $service->syncOriginalAttribute('module_data');
+        });
+    }
+
+    /**
+     * Remove keys from module_data under the same lock. Used when a stored
+     * fact is no longer true (an SSH pin after a reinstall) rather than
+     * overwritten with a sentinel.
+     */
+    private function forgetModuleData(Service $service, string ...$keys): void
+    {
+        DB::transaction(function () use ($service, $keys): void {
+            $locked = Service::query()->lockForUpdate()->findOrFail($service->getKey());
+            $data = is_array($locked->module_data) ? $locked->module_data : [];
+            foreach ($keys as $key) {
+                unset($data[$key]);
+            }
+            $locked->forceFill(['module_data' => $data])->save();
+            $service->module_data = $data;
+            $service->syncOriginalAttribute('module_data');
+        });
+    }
 
     public function getModuleName(): string
     {
@@ -212,6 +240,7 @@ final class LinodeModule extends AbstractServerModule implements
             ['name' => 'default_type', 'label' => 'Default instance type', 'type' => 'text', 'default' => 'g6-nanode-1', 'description' => 'Used when the product has no Package selected. Example: g6-nanode-1', 'placeholder' => 'g6-nanode-1'],
             ['name' => 'default_image', 'label' => 'Default image', 'type' => 'text', 'default' => 'linode/ubuntu24.04', 'description' => 'A Linode image id — the version is separated by a dot (linode/ubuntu24.04), never a dash.', 'placeholder' => 'linode/ubuntu24.04'],
             ['name' => 'migration_type', 'label' => 'Resize migration', 'type' => 'select', 'options' => ['cold' => 'Cold (power off during resize)', 'warm' => 'Warm (live, where the plan allows)'], 'default' => 'cold'],
+            ['name' => 'ssh_expected_fingerprint', 'label' => 'Expected SSH host-key fingerprints', 'type' => 'text', 'default' => '', 'description' => 'Optional: SHA-256 fingerprints (SHA256:...) of the host keys the web console may accept, separated by spaces. When set, any other key is refused before login and a matching one is pinned automatically. Leave empty to keep the first-use confirmation flow.', 'placeholder' => 'SHA256:...'],
             ['name' => 'brand_name', 'label' => 'Customer-facing brand', 'type' => 'text', 'default' => '', 'description' => 'Shown to customers instead of the provider name. Leave empty to use your company name.', 'placeholder' => 'Cloud VPS'],
             ['name' => 'tag_prefix', 'label' => 'Instance tag prefix', 'type' => 'text', 'default' => '', 'description' => 'Prefix of the tag put on every instance; the service id is appended. Leave empty to use your brand slug (gvps-42).', 'placeholder' => 'gvps-'],
         ];
@@ -530,7 +559,6 @@ final class LinodeModule extends AbstractServerModule implements
             'ipv4' => $ipv4,
             'region' => $region,
             'type' => $type,
-            'root_credential' => $rootPassword,
             'instance' => $instance,
         ]);
         $this->sendReadyEmail($service, $out);
@@ -708,8 +736,55 @@ final class LinodeModule extends AbstractServerModule implements
         $migration = (string) $server->setting('migration_type', 'cold');
         $api = $this->client($server);
         $live = $api->get("linode/instances/{$id}");
-        $currentType = trim((string) ($live['data']['type'] ?? ''));
-        $recordedType = trim((string) ($this->getModuleData($service)['linode_type'] ?? ''));
+        if (! $live['ok']) {
+            // Everything below is derived from this answer; acting on an empty
+            // one would resize or cancel options for the wrong instance.
+            return $this->fail('Could not read the instance before changing the package: '.$live['error'], $this->errorCodeFor($live), $this->isRetryableStatus($live['status']), $live['retry_after'] ?? null);
+        }
+
+        $options = $this->serviceOptions($service);
+
+        // Region and OS are hidden on the upgrade page, which posts their
+        // existing values. If those drifted, refuse a region change (a resize
+        // cannot move an instance and the price depends on it).
+        $liveRegion = trim((string) ($live['data']['region'] ?? ''));
+        $submittedRegion = trim((string) ($options['linode_region'] ?? $cfg['linode_region'] ?? ''));
+        if ($liveRegion !== '' && $submittedRegion !== '' && strcasecmp($liveRegion, $submittedRegion) !== 0) {
+            return $this->fail('The selected region ('.$submittedRegion.') is not the region this instance runs in ('.$liveRegion.'). Region cannot be changed from an upgrade; refresh the page and keep the current region.', 'REGION_CHANGE', false);
+        }
+
+        // Backups and private IPv4 are sold as configurable options. When
+        // they change, the instance has to follow. The service's current
+        // choices are read after core has written the new selection for an
+        // option upgrade, and from the product being moved to for a plan
+        // change (the service is still on the old product while the module
+        // runs).
+        $wantsBackups = $this->optionBool($options, 'linode_backups', $this->optionBool($cfg, 'linode_backups', false));
+        $wantsPrivateIp = $this->optionBool($options, 'linode_private_ip', $this->optionBool($cfg, 'linode_private_ip', false));
+
+        $backupsKnown = is_array($live['data']['backups'] ?? null) ? ($live['data']['backups']['enabled'] ?? null) : null;
+        $backupsOn = is_bool($backupsKnown)
+            ? $backupsKnown
+            : (bool) ($this->getModuleData($service)['linode_backups_enabled'] ?? false);
+        $privateAddress = trim((string) ($this->getModuleData($service)['linode_private_ipv4'] ?? ''));
+
+        // The acknowledgement was either posted with a direct change in this
+        // request, or bound to the accepted Upgrade this change is applying.
+        // Once an upgrade exists, a posted field (for example on the later
+        // payment request) is not authority: only the consent captured for
+        // that upgrade is.
+        $consent = $this->storedLossConsent($service, $newPackage);
+        $applyingUpgrade = $this->applyingAcceptedUpgrade($service, $newPackage);
+        $lossAllowed = fn (string $key): bool => (! $applyingUpgrade && $this->lossConfirmed([$key => true]))
+            || ($consent[$key] ?? null) === true;
+
+        // Refuse before any provider mutation: a resize or an enable that
+        // already succeeded before the refusal would have to be reconciled.
+        $losingBackups = ! $wantsBackups && $backupsOn;
+        $losingPrivateIp = ! $wantsPrivateIp && $privateAddress !== '';
+        if (($losingBackups && ! $lossAllowed('backups')) || ($losingPrivateIp && ! $lossAllowed('private_ipv4'))) {
+            return $this->fail('This change would delete Backups or release the Private IPv4 address. Acknowledge the data loss on the upgrade form first.', 'CONFIRM_LOSS', false);
+        }
 
         // The upgrade page on the same product calls changePackage() for a
         // configurable-option change too: the instance type is unchanged, so
@@ -717,10 +792,91 @@ final class LinodeModule extends AbstractServerModule implements
         // sent when the type actually changes (Linode refuses a resize to a
         // plan whose disk is smaller than what the instance already uses, so
         // a no-op resize could block a backups-only change).
+        $result = $this->applyPackageSteps($service, $server, $id, $cfg, $options, $live, $api, $migration);
+        if ($consent !== []) {
+            $this->forgetLossConsent($service, $consent);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Apply the provider mutations of a package change: resize, backups,
+     * private IPv4 and the recorded image. Runs after the preflight (region,
+     * type, loss consent) has passed. A pending marker is written before the
+     * first mutation and updated step by step, so an interrupted change leaves
+     * a record that can be inspected and retried; the per-step checks make the
+     * method idempotent (a resize is skipped when the type already matches,
+     * backups are enabled/disabled only when the state differs, private IPv4
+     * only when the address is missing or present).
+     */
+    private function applyPackageSteps(Service $service, Server $server, int $id, array $cfg, array $options, array $live, LinodeClient $api, string $migration): array
+    {
+        $currentType = trim((string) ($live['data']['type'] ?? ''));
+        $recordedType = trim((string) ($this->getModuleData($service)['linode_type'] ?? ''));
+        $type = trim((string) ($cfg['package_name'] ?? '')) ?: $this->pick([$cfg], self::TYPE_KEYS, '');
         $needsResize = $type !== ($currentType !== '' ? $currentType : $recordedType);
 
+        $wantsBackups = $this->optionBool($options, 'linode_backups', $this->optionBool($cfg, 'linode_backups', false));
+        $wantsPrivateIp = $this->optionBool($options, 'linode_private_ip', $this->optionBool($cfg, 'linode_private_ip', false));
+
+        $backupsKnown = is_array($live['data']['backups'] ?? null) ? ($live['data']['backups']['enabled'] ?? null) : null;
+        $backupsOn = is_bool($backupsKnown)
+            ? $backupsKnown
+            : (bool) ($this->getModuleData($service)['linode_backups_enabled'] ?? false);
+        $privateAddress = trim((string) ($this->getModuleData($service)['linode_private_ipv4'] ?? ''));
+
+        $losingBackups = ! $wantsBackups && $backupsOn;
+        $losingPrivateIp = ! $wantsPrivateIp && $privateAddress !== '';
         $notes = [];
         $moduleData = [];
+
+        $liveImage = trim((string) ($live['data']['image'] ?? ''));
+        $submittedImage = trim((string) ($options['linode_image'] ?? $cfg['linode_image'] ?? ''));
+        if ($liveImage !== '' && $submittedImage !== '' && $submittedImage !== $liveImage) {
+            $moduleData['linode_image'] = $liveImage;
+        }
+
+        // Write the pending marker before the first provider mutation and keep
+        // it in sync as each step completes, so an interruption leaves a
+        // record staff can inspect and retry.
+        $marker = [
+            'target_type' => $type,
+            'backups_intent' => $wantsBackups,
+            'private_ip_intent' => $wantsPrivateIp,
+            'image_target' => $submittedImage,
+            'steps' => [],
+        ];
+        $existingMarker = $this->getModuleData($service)['linode_package_change_pending'] ?? null;
+        if (is_array($existingMarker) && is_array($existingMarker['steps'] ?? null)) {
+            $marker['steps'] = array_values(array_filter(
+                $existingMarker['steps'],
+                fn ($step) => is_string($step) && $step !== ''
+            ));
+        }
+        $this->setModuleData($service, ['linode_package_change_pending' => $marker]);
+
+        $persistMarker = function () use ($service, &$marker): void {
+            $this->setModuleData($service, ['linode_package_change_pending' => $marker]);
+        };
+        $recordStep = function (string $step) use (&$marker, $persistMarker): void {
+            if (! in_array($step, $marker['steps'], true)) {
+                $marker['steps'][] = $step;
+                $persistMarker();
+            }
+        };
+        $failedStep = function (string $step, string $errorCode) use ($service, &$marker): void {
+            if (! in_array($step, $marker['steps'], true)) {
+                $marker['steps'][] = $step;
+            }
+            $this->setModuleData($service, ['linode_package_change_pending' => $marker]);
+            Log::critical('Linode package change left incomplete', [
+                'service_id' => $service->id,
+                'failed_step' => $step,
+                'error_code' => $errorCode,
+                'pending' => $marker,
+            ]);
+        };
 
         if ($needsResize) {
             $result = $api->post("linode/instances/{$id}/resize", [
@@ -730,32 +886,24 @@ final class LinodeModule extends AbstractServerModule implements
             ]);
             $this->logModule($service, 'changePackage', ['type' => $type], $result);
             if (! $result['ok']) {
+                $failedStep('resize', $this->errorCodeFor($result));
+
                 return $this->fail('Resize failed: '.$result['error'], $this->errorCodeFor($result), $this->isRetryableStatus($result['status']), $result['retry_after'] ?? null);
             }
 
-            $moduleData['linode_type'] = $type;
+            // Persist each provider change as it happens: a later refusal
+            // must not lose the fact that this one already happened.
+            $this->setModuleData($service, ['linode_type' => $type]);
+            $recordStep('resize');
             $notes[] = 'Instance resize started.';
         }
-
-        // Backups and private IPv4 are sold as configurable options. When
-        // they change, the instance has to follow. The service's current
-        // choices are read after core has written the new selection for an
-        // option upgrade, and from the product being moved to for a plan
-        // change (the service is still on the old product while the module
-        // runs).
-        $options = $this->serviceOptions($service);
-        $wantsBackups = $this->optionBool($options, 'linode_backups', $this->optionBool($cfg, 'linode_backups', false));
-        $wantsPrivateIp = $this->optionBool($options, 'linode_private_ip', $this->optionBool($cfg, 'linode_private_ip', false));
-
-        $backupsKnown = is_array($live['data']['backups'] ?? null) ? ($live['data']['backups']['enabled'] ?? null) : null;
-        $backupsOn = is_bool($backupsKnown)
-            ? $backupsKnown
-            : (bool) ($this->getModuleData($service)['linode_backups_enabled'] ?? false);
 
         if ($wantsBackups && ! $backupsOn) {
             $enable = $api->post("linode/instances/{$id}/backups/enable");
             $this->logModule($service, 'changePackage', ['backups_enabled' => true], $enable);
             if (! $enable['ok']) {
+                $failedStep('backups', $this->errorCodeFor($enable));
+
                 return $this->fail(
                     ($notes !== [] ? implode(' ', $notes).' ' : '').'Backups could not be enabled: '.$enable['error'],
                     $this->errorCodeFor($enable),
@@ -763,14 +911,17 @@ final class LinodeModule extends AbstractServerModule implements
                     $enable['retry_after'] ?? null,
                 );
             }
-            $moduleData['linode_backups_enabled'] = true;
+            $this->setModuleData($service, ['linode_backups_enabled' => true]);
+            $recordStep('backups');
             $notes[] = 'Backups enabled.';
-        } elseif (! $wantsBackups && $backupsOn) {
+        } elseif ($losingBackups) {
             // The customer gave up the backups option: stop the provider
             // billing for it as well. Linode deletes every backup on file.
             $cancel = $api->post("linode/instances/{$id}/backups/cancel");
             $this->logModule($service, 'changePackage', ['backups_enabled' => false], $cancel);
             if (! $cancel['ok']) {
+                $failedStep('backups', $this->errorCodeFor($cancel));
+
                 return $this->fail(
                     ($notes !== [] ? implode(' ', $notes).' ' : '').'Backups could not be turned off: '.$cancel['error'],
                     $this->errorCodeFor($cancel),
@@ -778,11 +929,11 @@ final class LinodeModule extends AbstractServerModule implements
                     $cancel['retry_after'] ?? null,
                 );
             }
-            $moduleData['linode_backups_enabled'] = false;
+            $this->setModuleData($service, ['linode_backups_enabled' => false]);
+            $recordStep('backups');
             $notes[] = 'Backups turned off.';
         }
 
-        $privateAddress = trim((string) ($this->getModuleData($service)['linode_private_ipv4'] ?? ''));
         if ($wantsPrivateIp) {
             if ($privateAddress === '') {
                 $ips = $this->fetchInstanceIps($api, $id);
@@ -799,6 +950,8 @@ final class LinodeModule extends AbstractServerModule implements
                 $allocate = $api->post("linode/instances/{$id}/ips", ['type' => 'ipv4', 'public' => false]);
                 $this->logModule($service, 'changePackage', ['private_ipv4' => true], $allocate);
                 if (! $allocate['ok']) {
+                    $failedStep('private_ipv4', $this->errorCodeFor($allocate));
+
                     return $this->fail(
                         ($notes !== [] ? implode(' ', $notes).' ' : '').'The private IPv4 address could not be added: '.$allocate['error'],
                         $this->errorCodeFor($allocate),
@@ -806,13 +959,16 @@ final class LinodeModule extends AbstractServerModule implements
                         $allocate['retry_after'] ?? null,
                     );
                 }
-                $moduleData['linode_private_ipv4'] = (string) ($allocate['data']['address'] ?? '');
+                $this->setModuleData($service, ['linode_private_ipv4' => (string) ($allocate['data']['address'] ?? '')]);
+                $recordStep('private_ipv4');
                 $notes[] = 'Private IPv4 address added.';
             }
-        } elseif (! $wantsPrivateIp && $privateAddress !== '') {
+        } elseif ($losingPrivateIp) {
             $remove = $api->call('DELETE', "linode/instances/{$id}/ips/{$privateAddress}");
             $this->logModule($service, 'changePackage', ['private_ipv4' => false], $remove);
             if (! $remove['ok']) {
+                $failedStep('private_ipv4', $this->errorCodeFor($remove));
+
                 return $this->fail(
                     ($notes !== [] ? implode(' ', $notes).' ' : '').'The private IPv4 address could not be released: '.$remove['error'],
                     $this->errorCodeFor($remove),
@@ -820,24 +976,169 @@ final class LinodeModule extends AbstractServerModule implements
                     $remove['retry_after'] ?? null,
                 );
             }
-            $moduleData['linode_private_ipv4'] = '';
-            if (isset($moduleData['linode_ips']) === false) {
-                $stored = $this->getModuleData($service)['linode_ips'] ?? null;
-                if (is_array($stored)) {
-                    $this->storeInstanceIps($service, array_values(array_filter($stored, fn ($ip) => (string) ($ip['address'] ?? '') !== $privateAddress)));
-                }
+            $this->setModuleData($service, ['linode_private_ipv4' => '']);
+            $stored = $this->getModuleData($service)['linode_ips'] ?? null;
+            if (is_array($stored)) {
+                $this->storeInstanceIps($service, array_values(array_filter($stored, fn ($ip) => (string) ($ip['address'] ?? '') !== $privateAddress)));
             }
+            $recordStep('private_ipv4');
             $notes[] = 'Private IPv4 address released.';
         }
 
         if ($moduleData !== []) {
             $this->setModuleData($service, $moduleData);
+            $recordStep('image');
         }
         if ($needsResize || $notes !== []) {
             $this->forgetActivity($id);
         }
 
+        $this->forgetModuleData($service, 'linode_package_change_pending');
+
         return $this->ok($service, $notes !== [] ? implode(' ', $notes) : 'Nothing on the server needed changing.');
+    }
+
+    /**
+     * Staff retry of an interrupted plan change: re-runs the remaining
+     * provider steps from the pending marker. The step logic is idempotent,
+     * so an already-applied step is a no-op. Refuses when no marker exists.
+     */
+    public function serverRetryPackageChange(Service $service): array
+    {
+        $server = $this->getServer($service);
+        $id = $this->instanceId($service);
+        if (! $server || $id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        if (! $this->typedConfirmationMatches($service)) {
+            return $this->fail('Type the server name to confirm retrying the pending plan change.', 'CONFIRM_MISMATCH', false);
+        }
+
+        $marker = $this->getModuleData($service)['linode_package_change_pending'] ?? null;
+        if (! is_array($marker)) {
+            return $this->fail('There is no pending plan change to retry.', 'NO_PENDING_CHANGE', false);
+        }
+
+        $cfg = [
+            'package_name' => (string) ($marker['target_type'] ?? ''),
+            'linode_backups' => ! empty($marker['backups_intent']) ? '1' : '0',
+            'linode_private_ip' => ! empty($marker['private_ip_intent']) ? '1' : '0',
+            'linode_image' => (string) ($marker['image_target'] ?? ''),
+        ];
+
+        $migration = (string) $server->setting('migration_type', 'cold');
+        $api = $this->client($server);
+        $live = $api->get("linode/instances/{$id}");
+        if (! $live['ok']) {
+            return $this->fail('Could not read the instance before retrying the package change: '.$live['error'], $this->errorCodeFor($live), $this->isRetryableStatus($live['status']), $live['retry_after'] ?? null);
+        }
+
+        return $this->applyPackageSteps($service, $server, $id, $cfg, $this->serviceOptions($service), $live, $api, $migration);
+    }
+
+    /**
+     * Called from the Upgrade::updated hook when an upgrade for this service
+     * transitions to completed while a package change is still marked
+     * pending. Writes a staff-visible module-log alert and a warning; it
+     * never touches the provider.
+     */
+    public function reconcilePackageChange(Upgrade $upgrade, Service $service): void
+    {
+        if (! in_array((string) $upgrade->type, ['product', 'configoptions'], true)) {
+            return;
+        }
+        if (strtolower((string) $upgrade->status) !== 'completed') {
+            return;
+        }
+        if (strtolower((string) $service->product?->server_type) !== 'linode'
+            && strtolower((string) $service->server?->type) !== 'linode') {
+            return;
+        }
+
+        $marker = $this->getModuleData($service)['linode_package_change_pending'] ?? null;
+        if (! is_array($marker)) {
+            return;
+        }
+
+        Log::warning('Linode upgrade completed with a pending package change', [
+            'service_id' => $service->id,
+            'upgrade_id' => $upgrade->id,
+            'pending' => $marker,
+        ]);
+
+        try {
+            ModuleLog::create([
+                'module' => $this->getModuleName(),
+                'action' => 'changePackageReconcile',
+                'request' => json_encode(['upgrade_id' => (int) $upgrade->id], JSON_UNESCAPED_SLASHES),
+                'response' => json_encode(['ok' => false, 'flag' => 'package_change_pending', 'pending' => $marker], JSON_UNESCAPED_SLASHES),
+                'service_id' => $service->id,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Linode reconciliation module log failed: '.$e->getMessage());
+        }
+    }
+
+    /**
+     * Staff re-baseline of the transfer ledger: re-anchors the counters to a
+     * fresh provider read. Pending balances, floors and candidates are
+     * cleared; already-billed history stays untouched. Guarded by typed
+     * confirmation and refuses when the provider read fails.
+     */
+    public function serverRebaselineTransfer(Service $service): array
+    {
+        $server = $this->getServer($service);
+        $id = $this->instanceId($service);
+        if (! $server || $id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        if (! $this->typedConfirmationMatches($service)) {
+            return $this->fail('Type the server name to confirm re-baselining the transfer ledger.', 'CONFIRM_MISMATCH', false);
+        }
+
+        $api = $this->client($server);
+        $transfer = $api->get("linode/instances/{$id}/transfer");
+        $used = (int) ($transfer['data']['used'] ?? -1);
+        $this->logModule($service, 'serverRebaselineTransfer', ['used_bytes' => $used], $transfer);
+        if (! $transfer['ok']) {
+            return $this->fail('Could not read the transfer usage: '.$transfer['error'], $this->errorCodeFor($transfer), $this->isRetryableStatus($transfer['status']), $transfer['retry_after'] ?? null);
+        }
+
+        if (! is_numeric($transfer['data']['used'] ?? null) || $used < 0) {
+            return $this->fail('The provider returned an unusable transfer reading.', 'INVALID_TRANSFER_READING', false);
+        }
+
+        $saved = DB::transaction(function () use ($service, $used): bool {
+            $locked = Service::query()->whereKey($service->getKey())->lockForUpdate()->first();
+            if (! $locked) {
+                return false;
+            }
+
+            $data = $this->getModuleData($locked);
+            $state = [
+                'seen' => $used,
+                'pending' => 0,
+                'billed' => max(0, (int) ($data['linode_transfer_billed_cents'] ?? 0)),
+                'floor' => 0,
+                'candidate' => null,
+                'pending_rates' => [],
+                'high_water_month' => now('UTC')->format('Y-m'),
+                'candidate_month' => null,
+            ];
+            $this->saveTransferState($locked, $data, $state);
+            $service->module_data = $locked->module_data;
+            $service->syncOriginalAttribute('module_data');
+
+            return true;
+        });
+
+        if (! $saved) {
+            return $this->fail('The service no longer exists; the transfer ledger was not re-baselined.', 'SERVICE_NOT_FOUND', false);
+        }
+
+        return $this->ok($service, 'Transfer billing was re-baselined to the current provider reading.');
     }
 
     /**
@@ -921,12 +1222,15 @@ final class LinodeModule extends AbstractServerModule implements
                 $service->update($attributes);
 
                 // What Linode bills for, in GB over the quota: the customer
-                // card shows it.
-                $this->setModuleData($service, ['linode_transfer_billable' => (int) ($transfer['data']['billable'] ?? 0)]);
+                // card shows it. Capture the previous poll's reading first so
+                // the ledger can corroborate a reset against the provider.
+                $billableGb = (int) ($transfer['data']['billable'] ?? 0);
+                $previousBillableGb = (int) ($this->getModuleData($service)['linode_transfer_billable'] ?? 0);
+                $this->setModuleData($service, ['linode_transfer_billable' => $billableGb]);
 
                 // Our own charge, at the exact per-GB rate (see the helper).
                 try {
-                    $this->billTransferOverage($service, $transfer['data'], $quotaGb);
+                    $this->billTransferOverage($service, $transfer['data'], $quotaGb, $previousBillableGb);
                 } catch (\Throwable $e) {
                     // The billing transaction rolls back both the charge and
                     // its counters. Report the failed service to the caller
@@ -1023,6 +1327,16 @@ final class LinodeModule extends AbstractServerModule implements
 
         $api = $this->client($server, 15);
 
+        // The live endpoint calls this on every page view and the hourly poll
+        // calls it again per service. A very short cache coalesces those
+        // bursts, but only once the hourly bookkeeping for this service is
+        // done - otherwise the next call must still run it.
+        $cacheKey = 'linode_usage_snapshot_'.$service->id;
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached) && Cache::has('linode_poll_'.$service->id)) {
+            return $cached;
+        }
+
         $instance = $api->get("linode/instances/{$id}");
         $transfer = $api->get("linode/instances/{$id}/transfer");
         $stats = $api->get("linode/instances/{$id}/stats");
@@ -1105,6 +1419,12 @@ final class LinodeModule extends AbstractServerModule implements
             ];
         }
 
+        // Only a real reading is cached: an all-null page would otherwise
+        // hide the next successful poll for the cache lifetime.
+        if ($instance['ok'] || $transfer['ok'] || $stats['ok']) {
+            Cache::put($cacheKey, $snapshot, now()->addSeconds(15));
+        }
+
         return $snapshot;
     }
 
@@ -1125,6 +1445,21 @@ final class LinodeModule extends AbstractServerModule implements
         if (Cache::has($key)) {
             return;
         }
+
+        // One runner per service: Cache::has() followed by work is not atomic,
+        // so two page views could both pass it. The lock is the guard; the
+        // marker below is written only after the work completed.
+        try {
+            $lock = Cache::lock($key.'.lock', 120);
+            if (! $lock->get()) {
+                return;
+            }
+        } catch (\Throwable) {
+            // A cache store without lock support keeps the old best effort.
+            $lock = null;
+        }
+
+        $completed = false;
 
         try {
             if ($instance['ok']) {
@@ -1154,9 +1489,13 @@ final class LinodeModule extends AbstractServerModule implements
             $catalogKey = 'linode_poll_catalog_'.$server->id;
             if (! Cache::has($catalogKey)) {
                 $this->warmCardCatalog($server);
+                // Warm the storefront plan catalogue on the same hourly path;
+                // StorePlans::warm() swallows failures and never throws here.
+                \Modules\Servers\Linode\StorePlans::warm();
                 Cache::put($catalogKey, true, now()->addMinutes(55));
             }
 
+            $billingOk = true;
             if ($transfer['ok']) {
                 $quotaGb = (float) ($transfer['data']['quota'] ?? 0);
                 if ($quotaGb <= 0) {
@@ -1165,11 +1504,17 @@ final class LinodeModule extends AbstractServerModule implements
                     $quotaGb = (float) ($instance['data']['specs']['transfer'] ?? 0);
                 }
 
-                $this->setModuleData($service, ['linode_transfer_billable' => (int) ($transfer['data']['billable'] ?? 0)]);
+                $billableGb = (int) ($transfer['data']['billable'] ?? 0);
+                // The stored billable is the previous poll's reading: capture
+                // it before the current one replaces it, so the ledger can
+                // corroborate a reset against the provider's own counter.
+                $previousBillableGb = (int) ($this->getModuleData($service)['linode_transfer_billable'] ?? 0);
+                $this->setModuleData($service, ['linode_transfer_billable' => $billableGb]);
 
                 try {
-                    $this->billTransferOverage($service, $transfer['data'], $quotaGb);
+                    $this->billTransferOverage($service, $transfer['data'], $quotaGb, $previousBillableGb);
                 } catch (\Throwable $e) {
+                    $billingOk = false;
                     Log::error('Linode transfer overage update failed', ['service_id' => $service->id, 'reason' => $e->getMessage()]);
                 }
             }
@@ -1184,11 +1529,18 @@ final class LinodeModule extends AbstractServerModule implements
                     Log::warning('Linode stats response has no io series', ['service_id' => $service->id, 'keys' => array_keys($statsBody)]);
                 }
             }
+
+            // A failed instance read or a failed charge is retried on the next
+            // poll; a successful run is the only thing that gets the marker.
+            $completed = $instance['ok'] && $billingOk;
         } catch (\Throwable $e) {
             Log::warning('Linode hourly state refresh failed', ['service_id' => $service->id, 'reason' => $e->getMessage()]);
+        } finally {
+            if ($completed) {
+                Cache::put($key, true, now()->addMinutes(55));
+            }
+            $lock?->release();
         }
-
-        Cache::put($key, true, now()->addMinutes(55));
     }
 
     // ─────────────────────────── staff service page ───────────────────────────
@@ -1263,6 +1615,13 @@ final class LinodeModule extends AbstractServerModule implements
 
         $buttons = $this->buttonsForStatus($status);
         $buttons['serverRefresh'] = 'Refresh status';
+        $buttons['serverResetSshHostKey'] = 'Reset saved SSH host key';
+
+        $data = $this->getModuleData($service);
+        if (is_array($data['linode_package_change_pending'] ?? null)) {
+            $buttons['serverRetryPackageChange'] = 'Retry pending plan change';
+        }
+        $buttons['serverRebaselineTransfer'] = 'Re-baseline transfer';
 
         return $buttons;
     }
@@ -1287,6 +1646,137 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         return $warnings;
+    }
+
+    /**
+     * PNLCS asks this before an upgrade is invoiced (#276). Cancelling backups
+     * on Linode deletes every backup on file, and a released private IPv4
+     * cannot be recovered, so a move that would lose either is refused until
+     * the customer acknowledges it. A plan change also cannot move an
+     * instance between regions, so a package whose carried or submitted
+     * region differs from the instance's recorded region is refused here -
+     * before an invoice exists - as well as in changePackage() against the
+     * live instance.
+     *
+     * The acknowledgement is posted by this module's client hook as
+     * linode_confirm_loss. It is bound to the Upgrade core creates for the
+     * accepted request by recordUpgradeConsent(), so a request core refuses
+     * cannot replace a pending upgrade's consent, and the apply request after
+     * payment can only use the consent of its own upgrade.
+     *
+     * @return array{problems: list<string>, warnings: list<string>}
+     */
+    public function packageChangeProblems(Service $service, Product $newProduct): array
+    {
+        $problems = [];
+        $warnings = [];
+
+        $regionProblem = $this->packageRegionProblem($service, $newProduct);
+        if ($regionProblem !== null) {
+            $problems[] = $regionProblem;
+        }
+
+        $losses = $this->packageLosses($service, $newProduct);
+        if (in_array(true, $losses, true)) {
+            $messages = $this->lossMessages($losses);
+            if ($this->lossConfirmed($losses)) {
+                $warnings = $messages;
+            } else {
+                $problems = array_merge($problems, $messages);
+            }
+        }
+
+        return ['problems' => $problems, 'warnings' => $warnings];
+    }
+
+    /**
+     * Refuse an unacknowledged same-product option upgrade before core
+     * inserts it. PNLCS has no packageChangeProblems() preflight on the
+     * OptionUpgradeService path, so without this a lossy option change would
+     * insert (and invoice) even when the acknowledgement is missing; the
+     * module would only refuse later, after core had committed the change.
+     *
+     * @throws \Illuminate\Validation\ValidationException
+     */
+    public function guardOptionUpgradeConsent(Upgrade $upgrade): void
+    {
+        if ((string) $upgrade->type !== 'configoptions') {
+            return;
+        }
+
+        $context = $this->upgradeConsentContext($upgrade);
+        if ($context === null) {
+            return;
+        }
+
+        [, , $losses] = $context;
+        if (! in_array(true, $losses, true) || $this->lossConfirmed($losses)) {
+            return;
+        }
+
+        throw \Illuminate\Validation\ValidationException::withMessages([
+            'linode_confirm_loss' => 'This change would delete Backups or release the Private IPv4 address. Acknowledge the data loss on the upgrade form first.',
+        ]);
+    }
+
+    /**
+     * Bind a posted data-loss acknowledgement to the Upgrade core has just
+     * accepted. Called from the Upgrade::created listener in hooks.php, after
+     * the request has passed packageChangeProblems()/guardOptionUpgradeConsent()
+     * and any other core refusal, so a rejected request never replaces
+     * another upgrade's consent. The accepted upgrade's own normalized
+     * selection is used to derive the losses, not the raw form, so the
+     * recorded consent describes exactly what will be applied after payment.
+     */
+    public function recordUpgradeConsent(Upgrade $upgrade): void
+    {
+        $context = $this->upgradeConsentContext($upgrade);
+        if ($context === null) {
+            return;
+        }
+
+        [$service, $product, $losses] = $context;
+        if (! in_array(true, $losses, true) || ! $this->lossConfirmed($losses)) {
+            return;
+        }
+
+        $this->storeLossConsent($service, $upgrade, $product, $losses);
+    }
+
+    /**
+     * The service, target product and losses described by an Upgrade's own
+     * accepted selection. Used by both the pre-insert guard and the consent
+     * captured after insert, so both agree on what the change would destroy.
+     *
+     * @return array{0: Service, 1: Product, 2: array{backups: bool, private_ipv4: bool}}|null
+     */
+    private function upgradeConsentContext(Upgrade $upgrade): ?array
+    {
+        $type = (string) $upgrade->type;
+        if (! in_array($type, ['product', 'configoptions'], true)) {
+            return null;
+        }
+
+        $service = Service::with('product')->find($upgrade->rel_id);
+        if (! $service || ! $service->product) {
+            return null;
+        }
+
+        if ($type === 'product') {
+            $product = Product::find((int) $upgrade->new_value);
+            if (! $product) {
+                return null;
+            }
+            $targetValues = $this->upgradeOptionsValues($upgrade->options);
+        } else {
+            $product = $service->product;
+            $decoded = json_decode((string) $upgrade->new_value, true);
+            $targetValues = is_array($decoded) && is_array($decoded['options'] ?? null)
+                ? $this->payloadValues($decoded['options'])
+                : [];
+        }
+
+        return [$service, $product, $this->lossesForTargetValues($service, $product, $targetValues)];
     }
 
     public function adminServiceFields(Service $service): array
@@ -1623,21 +2113,36 @@ final class LinodeModule extends AbstractServerModule implements
         $status = strtolower((string) ($live['data']['status'] ?? ''));
         $offline = in_array($status, ['offline', 'stopped'], true);
 
+        if ($offline) {
+            // The provider's answer replaces a stale "shutting_down" left by
+            // an earlier attempt that timed out.
+            $recorded = (string) ($this->getModuleData($service)['linode_status'] ?? '');
+            if ($recorded !== $status) {
+                $this->setModuleData($service, ['linode_status' => $status]);
+            }
+        }
+
         // Linode only applies a root password reset while the instance is
         // powered off. The customer should not have to juggle a shutdown and
         // a second submit: a running instance is shut down for the change,
         // the reset is relayed once it is offline, and the instance is booted
         // again afterwards unless the customer asked to leave it off.
+        $rebootAfter = request()->has('reboot_after') ? request()->boolean('reboot_after') : true;
+        $pendingReboot = ! empty($this->getModuleData($service)['linode_password_reboot_pending']);
+
         if (! $offline && $status !== 'running') {
             if ($status === '') {
                 return $this->fail('The server status is not known yet. Refresh the status and try again.', 'INSTANCE_STATUS_UNKNOWN', false);
+            }
+
+            if ($status === 'shutting_down' && $pendingReboot) {
+                return $this->fail('The server is still shutting down. Submit the new password again to finish; it will be started again afterwards.', 'INSTANCE_STOPPING', true);
             }
 
             return $this->fail('The server is busy ('.$this->neutralWord($status).'). Wait for the current action to finish and try again.', 'INSTANCE_BUSY', false);
         }
 
         $wasRunning = ! $offline;
-        $rebootAfter = request()->has('reboot_after') ? request()->boolean('reboot_after') : true;
 
         if ($wasRunning) {
             $shutdown = $api->post("linode/instances/{$id}/shutdown");
@@ -1646,11 +2151,18 @@ final class LinodeModule extends AbstractServerModule implements
                 return $this->fail('The server could not be shut down for the password change: '.$shutdown['error'], $this->errorCodeFor($shutdown), $this->isRetryableStatus($shutdown['status']), $shutdown['retry_after'] ?? null);
             }
 
-            $this->setModuleData($service, ['linode_status' => 'shutting_down']);
+            // Keep the reboot intent on the service: the submit may time out
+            // and be retried in a later request, when the instance is already
+            // offline and would otherwise look like it never had to restart.
+            $this->setModuleData($service, [
+                'linode_status' => 'shutting_down',
+                'linode_password_reboot_pending' => $rebootAfter,
+            ]);
             $this->forgetActivity($id);
 
             $waited = 0;
             $becameOffline = false;
+            $lastStatus = 'shutting_down';
             while ($waited < self::PASSWORD_SHUTDOWN_TIMEOUT) {
                 Sleep::for(self::PASSWORD_POLL_SECONDS)->seconds();
                 $waited += self::PASSWORD_POLL_SECONDS;
@@ -1661,6 +2173,9 @@ final class LinodeModule extends AbstractServerModule implements
                 }
 
                 $next = strtolower((string) ($check['data']['status'] ?? ''));
+                if ($next !== '') {
+                    $lastStatus = $next;
+                }
                 // shutting_down is still a transition: wait for the instance
                 // to actually report offline/stopped before changing the
                 // password, or the provider refuses the reset.
@@ -1671,7 +2186,11 @@ final class LinodeModule extends AbstractServerModule implements
             }
 
             if (! $becameOffline) {
-                return $this->fail('The server is still shutting down. Wait a moment, then submit the new password again.', 'INSTANCE_STOPPING', true);
+                // Bounded wait, not a multi-minute request: the pending flag
+                // makes the retry finish the job (and start the instance).
+                $this->setModuleData($service, ['linode_status' => $lastStatus]);
+
+                return $this->fail('The server is still shutting down. Submit the new password again to finish; it will be started again afterwards.', 'INSTANCE_STOPPING', true);
             }
 
             $this->setModuleData($service, ['linode_status' => 'offline']);
@@ -1679,17 +2198,25 @@ final class LinodeModule extends AbstractServerModule implements
 
         $result = $this->changePassword($service, $password);
 
-        // Put a previously running server back online even if the reset was
-        // refused, so a failed password change never leaves it powered off.
-        if ($wasRunning && $rebootAfter) {
+        // Put the server back online even if the reset was refused, so a
+        // failed password change never leaves it powered off. A reboot owed
+        // by an earlier attempt is honoured even when this retry found the
+        // instance already offline.
+        $shouldBoot = $rebootAfter && ($wasRunning || $pendingReboot);
+
+        if (! $shouldBoot && $pendingReboot) {
+            $this->setModuleData($service, ['linode_password_reboot_pending' => false]);
+        }
+
+        if ($shouldBoot) {
             $boot = $api->post("linode/instances/{$id}/boot");
             $this->logModule($service, 'serverPasswordBoot', [], $boot);
 
             if ($boot['ok']) {
-                $this->setModuleData($service, ['linode_status' => 'booting', 'linode_rescue_mode' => false]);
+                $this->setModuleData($service, ['linode_status' => 'booting', 'linode_rescue_mode' => false, 'linode_password_reboot_pending' => false]);
                 $this->forgetActivity($id);
             } else {
-                $this->setModuleData($service, ['linode_status' => 'offline', 'linode_rescue_mode' => false]);
+                $this->setModuleData($service, ['linode_status' => 'offline', 'linode_rescue_mode' => false, 'linode_password_reboot_pending' => false]);
 
                 if ($result['success']) {
                     return $this->ok($service, 'Root password changed. The server could not be started automatically ('.$boot['error'].') - boot it from the panel.');
@@ -1703,7 +2230,7 @@ final class LinodeModule extends AbstractServerModule implements
             return $result;
         }
 
-        if ($wasRunning) {
+        if ($wasRunning || $pendingReboot) {
             return $this->ok($service, $rebootAfter
                 ? 'Root password changed. The server was restarted and is coming back online.'
                 : 'Root password changed. The server remains powered off.');
@@ -1772,6 +2299,8 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         $this->setModuleData($service, ['linode_status' => 'rebooting', 'linode_rescue_mode' => false]);
+        // A restored backup may carry another host key; re-pin on next use.
+        $this->forgetModuleData($service, 'linode_ssh_host_key');
         $this->forgetActivity($id);
 
         return $this->ok($service, 'Backup from '.($available[$requested] ?: 'the selected date').' is being restored. The server reboots when it finishes.');
@@ -1856,11 +2385,40 @@ final class LinodeModule extends AbstractServerModule implements
         $service->password = $password;
         $service->save();
         $this->setModuleData($service, ['linode_status' => 'rebuilding', 'linode_image' => $image, 'linode_rescue_mode' => false]);
+        // A reinstall creates a new host key on the instance: the old pin
+        // would refuse every later console connection. Forget it and let the
+        // first connection after the rebuild pin the new key (TOFU again).
+        $this->forgetModuleData($service, 'linode_ssh_host_key');
         $this->forgetActivity($id);
 
-        $this->sendRebuildEmail($service, $image, $password);
+        $this->sendRebuildEmail($service, $image);
 
-        return $this->ok($service, 'Reinstall started on '.$this->imageLabel($image, $this->catalog($server, 5)['images'] ?? []).'. The new root password was emailed to you and saved on the service.');
+        return $this->ok($service, 'Reinstall started on '.$this->imageLabel($image, $this->catalog($server, 5)['images'] ?? []).'. The new root password was saved on the service; use the root password reset on the service page if you need a new one.');
+    }
+
+    /**
+     * Drop the saved SSH host-key pin. The next console connection runs the
+     * first-use confirmation again instead of being refused by a pin that no
+     * longer matches (for example after a restore or reinstall done outside
+     * this module). Destructive in that the trust decision is reset, so the
+     * customer types the server name to confirm.
+     */
+    public function serverResetSshHostKey(Service $service): array
+    {
+        if ($this->instanceId($service) === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        if (! $this->typedConfirmationMatches($service)) {
+            return $this->fail('Type the server name to confirm clearing the saved SSH host key.', 'CONFIRM_MISMATCH', false);
+        }
+
+        $this->forgetModuleData($service, 'linode_ssh_host_key');
+        // A pending first-use confirmation belongs to the key being replaced.
+        Cache::forget('linode_ssh_host_key_confirmation_'.$service->getKey());
+        $this->logModule($service, 'serverResetSshHostKey', [], ['ok' => true, 'status' => 200, 'error' => '']);
+
+        return $this->ok($service, 'The saved SSH host key was cleared. The next console connection will ask you to confirm the server\'s key again.');
     }
 
     /**
@@ -2661,7 +3219,6 @@ final class LinodeModule extends AbstractServerModule implements
             'ipv4' => $ipv4,
             'region' => (string) ($instance['region'] ?? ''),
             'type' => (string) ($instance['type'] ?? ''),
-            'root_credential' => (string) $service->password,
             'instance' => $instance,
         ]);
         $this->sendReadyEmail($service, $out);
@@ -2712,6 +3269,9 @@ final class LinodeModule extends AbstractServerModule implements
         $api = $this->client($server);
         $status = $this->instanceStatus($api, $id);
 
+        if ($status === 'shutting_down') {
+            return $this->fail('Shutdown is still in progress. Refresh the status before trying again.', 'INSTANCE_BUSY', true);
+        }
         if ($action === 'boot' && $status !== null && ! in_array($status, self::OFFLINE_STATUSES, true)) {
             return $this->ok($service, 'The instance is already running.');
         }
@@ -2818,6 +3378,10 @@ final class LinodeModule extends AbstractServerModule implements
         // and hunt for the form again.
         $specs['serverPassword'] = ['label' => 'Reset root password', 'form' => true];
 
+        // The console pin is a trust decision; clearing it is destructive in
+        // the sense that the next connection is asked to confirm again.
+        $specs['serverResetSshHostKey'] = ['label' => 'Reset saved SSH host key', 'style' => 'danger', 'typed' => true];
+
         return $specs;
     }
 
@@ -2850,7 +3414,9 @@ final class LinodeModule extends AbstractServerModule implements
                 ->where('service_id', $service->id)
                 ->whereIn('action', self::RESCUE_STATE_ACTIONS)
                 ->orderByDesc('id')
-                ->value('action');
+                ->cursor()
+                ->first(fn ($entry) => (json_decode((string) $entry->response, true)['ok'] ?? false) === true)
+                ?->action;
         } catch (\Throwable $e) {
             return false;
         }
@@ -3289,14 +3855,36 @@ final class LinodeModule extends AbstractServerModule implements
      * PNLCS's own overage stores a per-MB rate in decimal(10,4): $0.1024/GB is
      * the smallest it can charge, and the line rounds to cents. The module
      * therefore bills the exact per-GB rate itself as ordinary BillableItem
-     * charges (PNLCS invoices them like any other one-off charge). The used
-     * and billed GB are kept on the service, so a repeated poll bills nothing
-     * twice and a transfer-period rollover (used drops) bills the remainder
-     * of the old period first.
+     * charges.
+     *
+     * Linode's transfer endpoint returns the current monthly counter (used
+     * bytes), its quota and billable GB, but no period id or timestamp.
+     * /transfer/{year}/{month} is a rolling 30-day view of the current month,
+     * not a stable period, so it is not used. The exact reset time is unknown.
+     *
+     * A ledger epoch therefore starts only when both pieces of evidence agree:
+     * a counter drop is confirmed by a second lower reading, and the UTC month
+     * of the high-water observation is older than the month of the two low
+     * readings. The calendar alone never resets anything, and a stale,
+     * unchanged reading never advances the stored observation month, because
+     * that would destroy the evidence for a later genuine reset. This fixes
+     * the old lifetime floor: after a real month rollover and two low samples,
+     * the new period is billed from zero even when it stays below the old
+     * high-water, so consecutive quiet months are no longer absorbed forever.
+     *
+     * A drop that starts in the old month and confirms after the boundary is
+     * ambiguous, as is a legacy ledger with no observation month: both keep
+     * the conservative old-high-water floor. The old high-water is also kept
+     * as a floor for same-month drops, so a returning counter - gradually or
+     * in one step - is absorbed rather than billed twice. Rate changes apply
+     * only to newly consumed overage; already computed cents stay in per-rate
+     * buckets so a mixed-rate charge is described accurately, and pending
+     * buckets are settled or carried across a period transition without being
+     * re-rated.
      */
-    private function billTransferOverage(Service $service, array $transfer, float $quotaGb): void
+    private function billTransferOverage(Service $service, array $transfer, float $quotaGb, int $previousBillableGb = 0): void
     {
-        DB::transaction(function () use ($service, $transfer, $quotaGb): void {
+        DB::transaction(function () use ($service, $transfer, $quotaGb, $previousBillableGb): void {
             // Serialize polls for this service. The billable item and the
             // updated counters commit together, so a failed insert remains
             // eligible for a later retry and concurrent polls cannot double
@@ -3316,55 +3904,688 @@ final class LinodeModule extends AbstractServerModule implements
                 return;
             }
 
-            $usedGb = ((float) ($transfer['used'] ?? 0)) / 1073741824;
+            if (! is_numeric($transfer['used'] ?? null) || $transfer['used'] < 0) {
+                return;
+            }
+
+            $used = (int) $transfer['used'];
+            $quotaBytes = (int) round($quotaGb * 1073741824);
             $data = $this->getModuleData($locked);
-            $seenGb = (float) ($data['linode_transfer_seen_gb'] ?? 0);
-            $billedGb = (float) ($data['linode_transfer_billed_gb'] ?? 0);
 
-            // The transfer allowance resets every period: used drops.
-            if ($usedGb < $seenGb) {
-                $this->raiseOverageCharge($locked, max(0.0, $seenGb - $quotaGb) - $billedGb);
-                $billedGb = 0.0;
+            $decision = $this->transferBillingDecision(
+                $data,
+                $used,
+                $quotaBytes,
+                $rateGb,
+                now('UTC')->format('Y-m'),
+                $locked
+            );
+
+            $this->reconcileTransferResetEvidence($locked, $transfer, $previousBillableGb, $decision, $data);
+
+            foreach ($decision['charges'] as $charge) {
+                $this->raiseOverageCharge($locked, $charge['cents'], $rateGb, $charge['rates']);
             }
 
-            $overageGb = max(0.0, $usedGb - $quotaGb);
-            if (($overageGb - $billedGb) * $rateGb >= self::OVERAGE_BILL_THRESHOLD) {
-                $amount = $this->raiseOverageCharge($locked, $overageGb - $billedGb);
-                if ($amount > 0) {
-                    $billedGb += $amount / $rateGb;
-                }
-            }
-
-            $this->setModuleData($locked, [
-                'linode_transfer_seen_gb' => round($usedGb, 4),
-                'linode_transfer_billed_gb' => round($billedGb, 4),
-            ]);
+            $this->saveTransferState($locked, $data, $decision['state']);
         });
     }
 
-    /** One PNLCS charge for an amount of overage; returns what was billed. */
-    private function raiseOverageCharge(Service $service, float $gb): float
+    /**
+     * Cross-check the ledger's inferred reset against the provider's billable
+     * GB reading: a billable drop supports a reset, and a ledger reset with
+     * an unchanged or rising billable reading (or a drop with no reset) is a
+     * disagreement. This only logs and flags; it never changes what is billed.
+     * The disagreement is reported once, when it first appears, through the
+     * one-shot flag this method keeps in the ledger data — an hourly poll
+     * while the same disagreement persists adds no new rows, and readings
+     * agreeing again clear the flag silently so a renewed disagreement is
+     * reported once more.
+     *
+     * @param  array<string, mixed>  $transfer
+     * @param  array<string, mixed>  $decision
+     * @param  array<string, mixed>  $data Ledger module_data, modified by reference (the flag is persisted with the state afterwards).
+     */
+    private function reconcileTransferResetEvidence(Service $service, array $transfer, int $previousBillableGb, array $decision, array &$data): void
     {
-        $rateGb = $this->egressRateGb($service);
-        $amount = round($gb * $rateGb, 2);
+        $billableNow = (int) ($transfer['billable'] ?? 0);
+        if ($previousBillableGb <= 0 && $billableNow <= 0) {
+            return;
+        }
 
-        if ($gb <= 0 || $rateGb <= 0 || $amount < 0.01) {
-            return 0.0;
+        $resetInferred = (bool) ($decision['reset_inferred'] ?? false);
+        $dropped = $billableNow < $previousBillableGb;
+        $disagrees = ($resetInferred && ! $dropped) || (! $resetInferred && $dropped);
+
+        if (! $disagrees) {
+            if (! empty($data['linode_transfer_reconcile_flag'])) {
+                unset($data['linode_transfer_reconcile_flag']);
+            }
+
+            return;
+        }
+
+        if (! empty($data['linode_transfer_reconcile_flag'])) {
+            // The same disagreement is still standing; it was reported when it
+            // first appeared and stays flagged until the readings agree again.
+            return;
+        }
+
+        $data['linode_transfer_reconcile_flag'] = true;
+
+        Log::warning('Linode transfer ledger and provider billable disagree', [
+            'service_id' => $service->id,
+            'reset_inferred' => $resetInferred,
+            'billable_previous' => $previousBillableGb,
+            'billable_now' => $billableNow,
+        ]);
+
+        try {
+            ModuleLog::create([
+                'module' => $this->getModuleName(),
+                'action' => 'transferBillingReconcile',
+                'request' => json_encode([
+                    'reset_inferred' => $resetInferred,
+                    'billable_previous' => $previousBillableGb,
+                    'billable_now' => $billableNow,
+                ], JSON_UNESCAPED_SLASHES),
+                'response' => json_encode(['ok' => false, 'flag' => 'billable_does_not_corroborate'], JSON_UNESCAPED_SLASHES),
+                'service_id' => $service->id,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Linode transfer reconciliation module log failed: '.$e->getMessage());
+        }
+    }
+
+    /**
+     * Pure state transition for one transfer reading. Returns the next ledger
+     * state and the charges justified by the threshold or a confirmed reset,
+     * each with its per-rate breakdown.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array{state: array{seen: int|null, pending: int, billed: int, floor: int, candidate: int|null, pending_rates: array<string, int>, high_water_month: string|null, candidate_month: string|null}, charges: list<array{cents: int, rates: array<string, int>}>, reset_inferred: bool}
+     */
+    private function transferBillingDecision(array $data, int $used, int $quotaBytes, float $rateGb, string $utcMonth, ?Service $service = null): array
+    {
+        [$seen, $pending, $billed, $rateCents] = $this->legacyTransferState($data, $quotaBytes, $rateGb, $service);
+        $floor = max(0, (int) ($data['linode_transfer_reset_floor_bytes'] ?? 0));
+        $candidate = array_key_exists('linode_transfer_reset_candidate_bytes', $data)
+            ? (int) $data['linode_transfer_reset_candidate_bytes']
+            : null;
+        $currentMonth = $this->normalizeTransferMonth($utcMonth) ?? $utcMonth;
+        $highWaterMonth = $this->normalizeTransferMonth($data['linode_transfer_high_water_month'] ?? null);
+        $candidateMonth = $this->normalizeTransferMonth($data['linode_transfer_reset_candidate_month'] ?? null);
+        $threshold = (int) round(self::OVERAGE_BILL_THRESHOLD * 100);
+        $charges = [];
+
+        if ($seen !== null && $highWaterMonth === null) {
+            // A legacy ledger has no observation month. Anchor it to the
+            // current month rather than inventing an older one, so the next
+            // reset still needs a calendar change plus two fresh low samples.
+            $highWaterMonth = $currentMonth;
+        }
+
+        if ($seen !== null && $used < $seen) {
+            // A drop alone is not proof of a new period: a rounding artifact
+            // or a provider glitch drops too, and resetting on it would let
+            // the same bytes be charged again. Wait for a second low reading.
+            if ($candidate === null) {
+                return [
+                    'state' => [
+                        'seen' => $seen,
+                        'pending' => $pending,
+                        'billed' => $billed,
+                        'floor' => $floor,
+                        'candidate' => $used,
+                        'pending_rates' => $rateCents,
+                        'high_water_month' => $highWaterMonth,
+                        'candidate_month' => $currentMonth,
+                    ],
+                    'charges' => [],
+                    'reset_inferred' => false,
+                ];
+            }
+
+            // Two lower readings confirm a drop. It is a genuine new monthly
+            // period only when the high-water observation is from an older UTC
+            // month AND both low samples were observed in the current month.
+            // A drop that began before the boundary, or a legacy candidate
+            // with no month, stays conservative.
+            $newMonthlyPeriod = $highWaterMonth !== null
+                && $currentMonth > $highWaterMonth
+                && $candidateMonth === $currentMonth;
+
+            // Settle the old period's pending remainder with its own rate
+            // buckets before the transition; nothing already computed is
+            // re-rated.
+            if ($pending > 0) {
+                $charges[] = ['cents' => $pending, 'rates' => $rateCents];
+                $billed += $pending;
+            }
+            $pending = 0;
+            $rateCents = [];
+
+            if (! $newMonthlyPeriod) {
+                // Same month, a pre-boundary drop, or unknown legacy evidence:
+                // keep the old high-water as a floor. A recovery toward it is
+                // absorbed instead of rebilled.
+                return [
+                    'state' => [
+                        'seen' => $used,
+                        'pending' => 0,
+                        'billed' => $billed,
+                        'floor' => max($floor, $seen),
+                        'candidate' => null,
+                        'pending_rates' => [],
+                        'high_water_month' => $highWaterMonth,
+                        'candidate_month' => null,
+                    ],
+                    'charges' => $charges,
+                    'reset_inferred' => false,
+                ];
+            }
+
+            // Genuine month rollover: the new period starts from zero. Price
+            // any overage already present in the confirming reading - it can
+            // be below the old floor and still be genuine new usage - and
+            // carry the new per-rate bucket forward.
+            $newCents = max(0, $this->overageCents($used, $quotaBytes, $rateGb));
+            if ($newCents > 0) {
+                $pending = $newCents;
+                $rateCents = $this->addPendingRateCents([], $rateGb, $newCents);
+            }
+            if ($pending >= $threshold) {
+                $charges[] = ['cents' => $pending, 'rates' => $rateCents];
+                $billed += $pending;
+                $pending = 0;
+                $rateCents = [];
+            }
+
+            return [
+                'state' => [
+                    'seen' => $used,
+                    'pending' => $pending,
+                    'billed' => $billed,
+                    'floor' => 0,
+                    'candidate' => null,
+                    'pending_rates' => $rateCents,
+                    'high_water_month' => $currentMonth,
+                    'candidate_month' => null,
+                ],
+                'charges' => $charges,
+                'reset_inferred' => true,
+            ];
+        }
+
+        $candidate = null;
+        $candidateMonth = null;
+
+        if ($floor > 0) {
+            if ($used <= $floor) {
+                // The counter is recovering toward (or is back at) the old
+                // high-water, possibly in small steps. Those bytes were
+                // already billed in the previous epoch, so absorb them and
+                // preserve both the floor and any pending balance. Only a
+                // reading above the floor proves genuine new usage. A stale or
+                // lower reading must not advance the high-water month.
+                $seen = max($seen ?? 0, $used);
+                if ($pending >= $threshold && $pending > 0) {
+                    $charges[] = ['cents' => $pending, 'rates' => $rateCents];
+                    $billed += $pending;
+                    $pending = 0;
+                    $rateCents = [];
+                }
+
+                return [
+                    'state' => [
+                        'seen' => $seen,
+                        'pending' => $pending,
+                        'billed' => $billed,
+                        'floor' => $floor,
+                        'candidate' => null,
+                        'pending_rates' => $rateCents,
+                        'high_water_month' => $highWaterMonth,
+                        'candidate_month' => null,
+                    ],
+                    'charges' => $charges,
+                    'reset_inferred' => false,
+                ];
+            }
+
+            // Genuine excess above the old high-water: bill only the portion
+            // above the floor. Bytes up to the floor were already accounted
+            // for, and existing pending balances stay due.
+            $newCents = max(
+                0,
+                $this->overageCents($used, $quotaBytes, $rateGb)
+                    - $this->overageCents($floor, $quotaBytes, $rateGb)
+            );
+            if ($newCents > 0) {
+                $pending += $newCents;
+                $rateCents = $this->addPendingRateCents($rateCents, $rateGb, $newCents);
+            }
+            $seen = $used;
+            $floor = 0;
+            $highWaterMonth = $currentMonth;
+        } else {
+            $seen ??= 0;
+            $highWaterMonth ??= $currentMonth;
+
+            if ($used > $seen) {
+                // Only the newly consumed overage is priced, at the rate in
+                // effect now; pending cents from an earlier rate stay as they
+                // were computed. This is a new high-water observation, so the
+                // stored evidence month advances; an unchanged reading does
+                // not.
+                $newCents = max(
+                    0,
+                    $this->overageCents($used, $quotaBytes, $rateGb)
+                        - $this->overageCents($seen, $quotaBytes, $rateGb)
+                );
+                if ($newCents > 0) {
+                    $pending += $newCents;
+                    $rateCents = $this->addPendingRateCents($rateCents, $rateGb, $newCents);
+                }
+                $seen = $used;
+                $highWaterMonth = $currentMonth;
+            }
+        }
+
+        if ($pending >= $threshold) {
+            $charges[] = ['cents' => $pending, 'rates' => $rateCents];
+            $billed += $pending;
+            $pending = 0;
+            $rateCents = [];
+        }
+
+        return [
+            'state' => [
+                'seen' => $seen,
+                'pending' => $pending,
+                'billed' => $billed,
+                'floor' => $floor,
+                'candidate' => null,
+                'pending_rates' => $rateCents,
+                'high_water_month' => $highWaterMonth,
+                'candidate_month' => null,
+            ],
+            'charges' => $charges,
+            'reset_inferred' => false,
+        ];
+    }
+
+    /**
+     * A stored UTC month is evidence, never a reset trigger on its own.
+     */
+    private function normalizeTransferMonth(mixed $month): ?string
+    {
+        if (! is_string($month)) {
+            return null;
+        }
+
+        $month = trim($month);
+
+        return preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) === 1 ? $month : null;
+    }
+
+    /**
+     * The current billing counters, migrating the four-decimal GB state an
+     * earlier version wrote. Legacy period keys are ignored: they were a
+     * guess, and the high-water mark plus a confirmed reset replaces them.
+     * Unbilled legacy overage is reconstructed from seen GB minus billed GB
+     * and the quota, rather than trusting a stale due-cents total.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array{0: int|null, 1: int, 2: int, 3: array<string, int>} [seen bytes, pending cents, billed cents, pending cents by rate]
+     */
+    private function legacyTransferState(array $data, int $quotaBytes, float $rateGb, ?Service $service = null): array
+    {
+        if (array_key_exists('linode_transfer_seen_bytes', $data)) {
+            $billed = max(0, (int) ($data['linode_transfer_billed_cents'] ?? 0));
+            $pending = array_key_exists('linode_transfer_pending_cents', $data)
+                ? max(0, (int) $data['linode_transfer_pending_cents'])
+                // The previous state kept what was due but not yet charged.
+                : max(0, (int) ($data['linode_transfer_due_cents'] ?? 0) - $billed);
+            $rateCents = $this->cleanPendingRates($data['linode_transfer_pending_rates'] ?? null);
+
+            if ($pending > 0 && (int) array_sum($rateCents) !== $pending) {
+                $knownRate = (float) ($data['linode_transfer_rate'] ?? $rateGb);
+                $rateCents = $this->addPendingRateCents([], $knownRate > 0 ? $knownRate : $rateGb, $pending);
+            }
+
+            return [(int) $data['linode_transfer_seen_bytes'], $pending, $billed, $pending > 0 ? $rateCents : []];
+        }
+
+        if (! array_key_exists('linode_transfer_seen_gb', $data)) {
+            return [null, 0, 0, []];
+        }
+
+        $legacyRate = (float) ($data['linode_transfer_rate'] ?? 0);
+        if ($legacyRate <= 0) {
+            $legacyRate = $this->legacyOverageRateFromCharges($service, $rateGb);
+        }
+        if ($legacyRate <= 0) {
+            $legacyRate = $rateGb;
+        }
+
+        $seenGb = max(0.0, (float) $data['linode_transfer_seen_gb']);
+        $billedGb = max(0.0, (float) ($data['linode_transfer_billed_gb'] ?? 0));
+        $quotaGb = $quotaBytes / 1073741824;
+        $overageGb = max(0.0, $seenGb - $quotaGb);
+        $pendingGb = max(0.0, $overageGb - $billedGb);
+
+        $pending = (int) round($pendingGb * $legacyRate * 100);
+        $billed = array_key_exists('linode_transfer_billed_cents', $data)
+            ? max(0, (int) $data['linode_transfer_billed_cents'])
+            : max(0, (int) round($billedGb * $legacyRate * 100));
+        $rateCents = $pending > 0 ? $this->addPendingRateCents([], $legacyRate, $pending) : [];
+
+        return [
+            (int) round($seenGb * 1073741824),
+            $pending,
+            $billed,
+            $rateCents,
+        ];
+    }
+
+    /**
+     * Recover a legacy per-GB overage rate from past transfer-overage charge
+     * descriptions when the old ledger did not store one. Only used when every
+     * matching row agrees on one rate; mixed or disagreeing descriptions keep
+     * the current-rate fallback with a warning.
+     */
+    private function legacyOverageRateFromCharges(?Service $service, float $fallback): float
+    {
+        if ($service === null) {
+            return $fallback;
+        }
+
+        try {
+            $descriptions = BillableItem::query()
+                ->where('client_id', $service->client_id)
+                ->where('description', 'like', '%Transfer overage%')
+                ->orderBy('id')
+                ->pluck('description')
+                ->map(fn ($value) => (string) $value)
+                // Charges carry no service column; their description ends with
+                // the label the charge was raised for, so keep only this
+                // service's own rows. A sibling service on another rate must
+                // not set the rate recovered for this one, and a renamed
+                // server simply loses its history and falls back to the
+                // current rate, which is the documented safe behavior.
+                ->filter(fn ($value) => $this->descriptionCarriesServiceLabel($value, $service))
+                ->all();
+        } catch (\Throwable $e) {
+            Log::warning('Linode legacy transfer rate lookup failed', ['service_id' => $service->id, 'reason' => $e->getMessage()]);
+
+            return $fallback;
+        }
+
+        return $this->parseOverageRateFromDescriptions($descriptions, $fallback);
+    }
+
+    /**
+     * Whether an overage charge description was raised for this service: it
+     * ends with "- <label>", the label being the domain (or "#<id>") the
+     * charge was raised with.
+     */
+    private function descriptionCarriesServiceLabel(string $description, Service $service): bool
+    {
+        $label = strtolower(trim($service->domain ?: '#'.$service->id));
+        if ($label === '') {
+            return false;
+        }
+
+        return str_ends_with(strtolower(trim($description)), '- '.$label);
+    }
+
+    /**
+     * The single rate all given overage charge descriptions agree on, or the
+     * fallback when there are no rates or they disagree. Parsed from the
+     * compact `@ $<number>/GB` form the charge descriptions use.
+     *
+     * @param  list<string>  $descriptions
+     */
+    private function parseOverageRateFromDescriptions(array $descriptions, float $fallback): float
+    {
+        $rates = [];
+        foreach ($descriptions as $description) {
+            // A mixed-rate description carries more than one rate; all of
+            // them are collected so a mixed row makes the set disagree.
+            if (preg_match_all('/@ \$([0-9]+(?:\.[0-9]+)?)\/GB/', $description, $matches) > 0) {
+                foreach ($matches[1] as $token) {
+                    $rate = (float) $token;
+                    if ($rate > 0) {
+                        $rates[] = $rate;
+                    }
+                }
+            }
+        }
+
+        if ($rates === []) {
+            return $fallback;
+        }
+
+        $unique = array_values(array_unique($rates));
+        if (count($unique) !== 1) {
+            try {
+                Log::warning('Linode legacy transfer charges disagree on the rate', ['rates' => $unique]);
+            } catch (\Throwable) {
+                // Outside an application context (DB-free tests) log only.
+            }
+
+            return $fallback;
+        }
+
+        return $unique[0];
+    }
+
+    /**
+     * Build the module_data array for a ledger state and drop the legacy keys
+     * it replaces. Pure so the migration and state round-trip are testable
+     * without a database.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  array{seen: int|null, pending: int, billed: int, floor: int, candidate: int|null, pending_rates: array<string, int>, high_water_month?: string|null, candidate_month?: string|null}  $state
+     * @return array<string, mixed>
+     */
+    private function transferStateData(array $data, array $state): array
+    {
+        unset(
+            $data['linode_transfer_seen_gb'],
+            $data['linode_transfer_billed_gb'],
+            $data['linode_transfer_period'],
+            $data['linode_transfer_rate'],
+            $data['linode_transfer_due_cents'],
+        );
+
+        if ($state['seen'] === null) {
+            unset($data['linode_transfer_seen_bytes']);
+        } else {
+            $data['linode_transfer_seen_bytes'] = $state['seen'];
+        }
+        $data['linode_transfer_pending_cents'] = $state['pending'];
+        $data['linode_transfer_billed_cents'] = $state['billed'];
+
+        if ($state['floor'] > 0) {
+            $data['linode_transfer_reset_floor_bytes'] = $state['floor'];
+        } else {
+            unset($data['linode_transfer_reset_floor_bytes']);
+        }
+
+        if ($state['candidate'] !== null) {
+            $data['linode_transfer_reset_candidate_bytes'] = $state['candidate'];
+        } else {
+            unset($data['linode_transfer_reset_candidate_bytes']);
+        }
+
+        $highWaterMonth = $this->normalizeTransferMonth($state['high_water_month'] ?? null);
+        if ($state['seen'] !== null && $highWaterMonth !== null) {
+            $data['linode_transfer_high_water_month'] = $highWaterMonth;
+        } else {
+            unset($data['linode_transfer_high_water_month']);
+        }
+
+        $candidateMonth = $this->normalizeTransferMonth($state['candidate_month'] ?? null);
+        if ($state['candidate'] !== null && $candidateMonth !== null) {
+            $data['linode_transfer_reset_candidate_month'] = $candidateMonth;
+        } else {
+            unset($data['linode_transfer_reset_candidate_month']);
+        }
+
+        if ($state['pending'] > 0 && $state['pending_rates'] !== []) {
+            $data['linode_transfer_pending_rates'] = $state['pending_rates'];
+        } else {
+            unset($data['linode_transfer_pending_rates']);
+        }
+
+        return $data;
+    }
+
+    /**
+     * Persist the counters (including UTC-month evidence) and drop the
+     * guessed-period/rate keys they replace. Called while the service row is
+     * locked.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  array{seen: int|null, pending: int, billed: int, floor: int, candidate: int|null, pending_rates: array<string, int>, high_water_month?: string|null, candidate_month?: string|null}  $state
+     */
+    private function saveTransferState(Service $service, array $data, array $state): void
+    {
+        $service->forceFill(['module_data' => $this->transferStateData($data, $state)])->save();
+    }
+
+    /** Overage in cents for a byte reading, at one rate. */
+    private function overageCents(int $usedBytes, int $quotaBytes, float $rateGb): int
+    {
+        $overGb = max(0, $usedBytes - $quotaBytes) / 1073741824;
+
+        return (int) round($overGb * $rateGb * 100);
+    }
+
+    /**
+     * A normalized array key for a per-GB rate.
+     */
+    private function transferRateKey(float $rateGb): string
+    {
+        return rtrim(rtrim(number_format($rateGb, 6, '.', ''), '0'), '.');
+    }
+
+    /**
+     * @param  array<string, int>  $rateCents
+     * @return array<string, int>
+     */
+    private function addPendingRateCents(array $rateCents, float $rateGb, int $cents): array
+    {
+        if ($cents <= 0 || $rateGb <= 0) {
+            return $rateCents;
+        }
+
+        $key = $this->transferRateKey($rateGb);
+        $rateCents[$key] = ($rateCents[$key] ?? 0) + $cents;
+
+        return $rateCents;
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    private function cleanPendingRates(mixed $raw): array
+    {
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $rates = [];
+        foreach ($raw as $rate => $cents) {
+            if (! is_numeric($rate) || (float) $rate <= 0) {
+                continue;
+            }
+            $rates = $this->addPendingRateCents($rates, (float) $rate, max(0, (int) $cents));
+        }
+
+        return $rates;
+    }
+
+    private function raiseOverageCharge(Service $service, int $cents, float $rateGb, array $rateCents = []): void
+    {
+        if ($cents <= 0 || $rateGb <= 0) {
+            return;
         }
 
         BillableItem::create([
             'client_id' => $service->client_id,
-            'description' => sprintf(
-                'Transfer overage: %s GB @ $%s/GB - %s',
-                rtrim(rtrim(number_format($gb, 2, '.', ''), '0'), '.'),
-                rtrim(rtrim(number_format($rateGb, 4, '.', ''), '0'), '.'),
+            'description' => $this->overageChargeDescription(
+                $cents,
+                $rateGb,
+                $rateCents,
                 $service->domain ?: '#'.$service->id
             ),
-            'amount' => $amount,
+            'amount' => $cents / 100,
             'due_date' => now()->toDateString(),
         ]);
+    }
 
-        return $amount;
+    /**
+     * Describe a charge from its actual per-rate buckets. A mixed-rate charge
+     * lists each rate's own GB amount instead of inventing one GB figure at
+     * the current rate.
+     *
+     * @param  array<string, int>  $rateCents
+     */
+    private function overageChargeDescription(int $cents, float $rateGb, array $rateCents, string $label): string
+    {
+        $buckets = [];
+        foreach ($rateCents as $rate => $bucketCents) {
+            $rate = (float) $rate;
+            $bucketCents = (int) $bucketCents;
+            if ($rate <= 0 || $bucketCents <= 0) {
+                continue;
+            }
+            $key = $this->transferRateKey($rate);
+            if (! isset($buckets[$key])) {
+                $buckets[$key] = ['rate' => $rate, 'cents' => 0];
+            }
+            $buckets[$key]['cents'] += $bucketCents;
+        }
+
+        if ($buckets === [] || (int) array_sum(array_column($buckets, 'cents')) !== $cents) {
+            $buckets = [$this->transferRateKey($rateGb) => ['rate' => $rateGb, 'cents' => $cents]];
+        }
+
+        if (count($buckets) === 1) {
+            $bucket = reset($buckets);
+            $gb = ($bucket['cents'] / 100) / $bucket['rate'];
+
+            return sprintf(
+                'Transfer overage: %s GB @ $%s/GB - %s',
+                $this->formatTransferNumber($gb, 2),
+                $this->formatTransferNumber($bucket['rate'], 6),
+                $label
+            );
+        }
+
+        $parts = [];
+        foreach ($buckets as $bucket) {
+            $gb = ($bucket['cents'] / 100) / $bucket['rate'];
+            $parts[] = sprintf(
+                '%s GB @ $%s/GB',
+                $this->formatTransferNumber($gb, 2),
+                $this->formatTransferNumber($bucket['rate'], 6)
+            );
+        }
+
+        return sprintf(
+            'Transfer overage: $%s across mixed rates (%s) - %s',
+            number_format($cents / 100, 2, '.', ''),
+            implode(' + ', $parts),
+            $label
+        );
+    }
+
+    private function formatTransferNumber(float $value, int $decimals): string
+    {
+        return rtrim(rtrim(number_format($value, $decimals, '.', ''), '0'), '.');
     }
 
     /**
@@ -3445,6 +4666,676 @@ final class LinodeModule extends AbstractServerModule implements
         }
 
         return $chosen;
+    }
+
+    /**
+     * The customer's present add-on choices that a move onto the product
+     * would destroy, from what is actually recorded (not a fresh API call:
+     * a preflight must not spend provider quota).
+     *
+     * @return array{backups: bool, private_ipv4: bool}
+     */
+    private function packageLosses(Service $service, Product $newProduct): array
+    {
+        $data = $this->getModuleData($service);
+        $current = $this->serviceOptions($service);
+
+        $hasBackups = ! empty($data['linode_backups_enabled'])
+            || $this->optionBool($current, 'linode_backups', false);
+        $hasPrivateIp = trim((string) ($data['linode_private_ipv4'] ?? '')) !== ''
+            || $this->optionBool($current, 'linode_private_ip', false);
+
+        $target = $this->productConfigValues($newProduct);
+        $chosen = $this->chosenPlanOptions($newProduct);
+        // Whether the customer submitted this product's options form. On a
+        // GET (the page before a choice is made) an absent option keeps the
+        // present value; on a submitted form an unchecked checkbox posts
+        // nothing, so its absence is an explicit opt-out, not a carry-over.
+        $submitted = $this->planOptionsSubmitted($newProduct);
+
+        // A choice posted on the form wins; otherwise an option the new
+        // product still offers carries the value core's carriedSelection()
+        // would take (not necessarily the present value); only a product
+        // without the option falls back to its own default.
+        $kept = function (string $key, bool $now) use ($target, $chosen, $newProduct, $submitted, $service): bool {
+            if (array_key_exists($key, $chosen)) {
+                return $this->optionBool($chosen, $key, false);
+            }
+            if ($submitted && $this->productHasOption($newProduct, $key)) {
+                return false;
+            }
+            if ($this->productHasOption($newProduct, $key)) {
+                return $this->carriedLossValue($service, $newProduct, $key, $now);
+            }
+
+            return $this->optionBool($target, $key, false);
+        };
+
+        return [
+            'backups' => $hasBackups && ! $kept('linode_backups', $hasBackups),
+            'private_ipv4' => $hasPrivateIp && ! $kept('linode_private_ip', $hasPrivateIp),
+        ];
+    }
+
+    /**
+     * A region the target package would run the instance in that is not the
+     * region the instance is recorded in. Uses only carried/submitted plan
+     * options and product settings, so an invoice is never raised for a move
+     * changePackage() must refuse. The live instance is checked again at
+     * apply time.
+     */
+    private function packageRegionProblem(Service $service, Product $newProduct): ?string
+    {
+        $data = $this->getModuleData($service);
+        $current = trim((string) ($data['linode_region'] ?? ''));
+        if ($current === '') {
+            $current = trim((string) ($this->serviceOptions($service)['linode_region'] ?? ''));
+        }
+        if ($current === '') {
+            return null;
+        }
+
+        $target = $this->targetRegion($service, $newProduct);
+        if ($target === '' || strcasecmp($target, $current) === 0) {
+            return null;
+        }
+
+        return 'Region mismatch: this package would run the server in '.$target.'. A plan change cannot move an instance between regions. Choose a package sold in '.$current.' or contact support.';
+    }
+
+    private function targetRegion(Service $service, Product $newProduct): string
+    {
+        $fallback = trim((string) ($this->productConfigValues($newProduct)['linode_region'] ?? ''));
+        if (! $this->productHasOption($newProduct, 'linode_region')) {
+            return $fallback;
+        }
+
+        $chosen = $this->chosenPlanOptions($newProduct);
+        if (array_key_exists('linode_region', $chosen)) {
+            return trim((string) $chosen['linode_region']);
+        }
+        if ($this->planOptionsSubmitted($newProduct)) {
+            // No submitted value: core refuses a required choice, or ignores
+            // an option with no sub-options; the package fallback matches
+            // both without pretending a region was selected.
+            return $fallback;
+        }
+
+        $carried = $this->carriedOptionValue($service, $newProduct, 'linode_region');
+
+        return $carried !== '' ? $carried : $fallback;
+    }
+
+    /**
+     * The value core's carriedSelection() gives an option of the target
+     * product: the same sub-option name the service has now, else its first
+     * visible sub-option. Hidden options and sub-options are ignored exactly
+     * as core's groupsFor() ignores them.
+     */
+    private function carriedOptionValue(Service $service, Product $product, string $key): string
+    {
+        $option = $this->visibleOption($product, $key);
+        if (! $option instanceof ConfigOption) {
+            return '';
+        }
+
+        $sub = $this->carriedSub($service, $option, $key);
+        if (! $sub instanceof ConfigOptionSub) {
+            return '';
+        }
+
+        return trim(explode('|', (string) $sub->option_name, 2)[0]);
+    }
+
+    /** The carried add-on boolean for a key the target product offers. */
+    private function carriedLossValue(Service $service, Product $product, string $key, bool $now): bool
+    {
+        $option = $this->visibleOption($product, $key);
+        if (! $option instanceof ConfigOption) {
+            return $now;
+        }
+
+        // Core carries a checkbox only when the service already has a row
+        // for it; an unchecked/absent option stays absent.
+        if ($option->isCheckbox()) {
+            return $this->serviceOptionRow($service, $option, $key) !== null;
+        }
+
+        $sub = $this->carriedSub($service, $option, $key);
+        if (! $sub instanceof ConfigOptionSub) {
+            return false;
+        }
+
+        $value = trim(explode('|', (string) $sub->option_name, 2)[0]);
+
+        return $this->optionBool([$key => $value], $key, false);
+    }
+
+    private function visibleOption(Product $product, string $key): ?ConfigOption
+    {
+        return ConfigOption::query()
+            ->where('hidden', false)
+            ->where('option_name', 'like', $key.'|%')
+            ->whereHas('group.productLinks', fn ($query) => $query->where('product_id', $product->id))
+            ->with(['subs' => fn ($query) => $query->where('hidden', false)])
+            ->first();
+    }
+
+    private function serviceOptionRow(Service $service, ConfigOption $option, string $key): mixed
+    {
+        $rows = $service->configOptions()->with('option', 'sub')->get();
+
+        return $rows->firstWhere('config_id', $option->id)
+            ?? $rows->first(fn ($r) => $this->optionKey($r->option?->option_name) === $key);
+    }
+
+    private function carriedSub(Service $service, ConfigOption $option, string $key): ?ConfigOptionSub
+    {
+        $row = $this->serviceOptionRow($service, $option, $key);
+        $subs = $option->subs->sortBy('sort_order')->values();
+        $sub = null;
+        if ($row) {
+            $sub = $subs->firstWhere('id', (int) $row->option_id)
+                ?? ($row->sub ? $subs->first(fn ($s) => $s->option_name === $row->sub->option_name) : null);
+        }
+
+        return $sub ?? $subs->first();
+    }
+
+    /**
+     * @param  array{backups: bool, private_ipv4: bool}  $losses
+     * @return list<string>
+     */
+    private function lossMessages(array $losses): array
+    {
+        $messages = [];
+
+        if ($losses['backups'] ?? false) {
+            $messages[] = 'Backups will be turned off and every backup and snapshot on file will be deleted. This cannot be undone.';
+        }
+
+        if ($losses['private_ipv4'] ?? false) {
+            $messages[] = 'The Private IPv4 address will be released and cannot be recovered.';
+        }
+
+        return $messages;
+    }
+
+    /**
+     * Whether the request explicitly acknowledges each loss. A plain
+     * linode_confirm_loss=1 accepts all of them; an array acknowledges them
+     * one by one. Every lost item needs an affirmative scalar of its own:
+     * "false", "no" or a nested array is not consent.
+     *
+     * @param  array{backups: bool, private_ipv4: bool}  $losses
+     */
+    private function lossConfirmed(array $losses): bool
+    {
+        $raw = request()->input('linode_confirm_loss');
+
+        if (is_array($raw)) {
+            foreach ($losses as $key => $lost) {
+                if ($lost && (! array_key_exists($key, $raw) || ! $this->affirmativeFlag($raw[$key]))) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return $this->affirmativeFlag($raw);
+    }
+
+    /**
+     * One acknowledgement value, accepted only when the scalar form of
+     * linode_confirm_loss would accept it. empty() and truthiness would
+     * count "false", "no" and non-empty arrays as consent.
+     */
+    private function affirmativeFlag(mixed $value): bool
+    {
+        return is_scalar($value) && filter_var($value, FILTER_VALIDATE_BOOLEAN) === true;
+    }
+
+    /**
+     * The losses a change to an accepted upgrade's selection would destroy.
+     *
+     * @param  array<string, mixed>  $targetValues
+     * @return array{backups: bool, private_ipv4: bool}
+     */
+    private function lossesForTargetValues(Service $service, Product $product, array $targetValues): array
+    {
+        $data = $this->getModuleData($service);
+        $current = $this->serviceOptions($service);
+
+        $hasBackups = ! empty($data['linode_backups_enabled'])
+            || $this->optionBool($current, 'linode_backups', false);
+        $hasPrivateIp = trim((string) ($data['linode_private_ipv4'] ?? '')) !== ''
+            || $this->optionBool($current, 'linode_private_ip', false);
+
+        $cfg = $this->productConfigValues($product);
+        $kept = function (string $key, bool $now) use ($product, $targetValues, $cfg): bool {
+            if (array_key_exists($key, $targetValues)) {
+                return $this->optionBool($targetValues, $key, false);
+            }
+            if ($this->productHasOption($product, $key)) {
+                return false;
+            }
+
+            return $this->optionBool($cfg, $key, false);
+        };
+
+        return [
+            'backups' => $hasBackups && ! $kept('linode_backups', $hasBackups),
+            'private_ipv4' => $hasPrivateIp && ! $kept('linode_private_ip', $hasPrivateIp),
+        ];
+    }
+
+    /**
+     * Values selected by an accepted product Upgrade's stored options map
+     * (option id => sub-option id or quantity).
+     *
+     * @return array<string, string>
+     */
+    private function upgradeOptionsValues(mixed $raw): array
+    {
+        $decoded = is_string($raw) ? json_decode($raw, true) : $raw;
+        if (! is_array($decoded)) {
+            return [];
+        }
+
+        $values = [];
+        foreach ($decoded as $optionId => $value) {
+            $option = ConfigOption::find((int) $optionId);
+            if (! $option instanceof ConfigOption || ! is_scalar($value)) {
+                continue;
+            }
+            $key = $this->optionKey($option->option_name);
+            if ($key === '') {
+                continue;
+            }
+            if ($option->isQuantity()) {
+                $values[$key] = (string) (int) $value;
+            } elseif ($option->isCheckbox()) {
+                $values[$key] = ((int) $value > 0) ? '1' : '0';
+            } else {
+                $sub = ConfigOptionSub::find((int) $value);
+                if ($sub instanceof ConfigOptionSub && (int) $sub->config_id === (int) $option->id) {
+                    $values[$key] = trim(explode('|', (string) $sub->option_name, 2)[0]);
+                }
+            }
+        }
+
+        return $values;
+    }
+
+    /**
+     * Values selected by a configoptions Upgrade's stored cart payload.
+     *
+     * @param  array<int, mixed>  $payload
+     * @return array<string, string>
+     */
+    private function payloadValues(array $payload): array
+    {
+        $values = [];
+        foreach ($payload as $row) {
+            if (! is_array($row)) {
+                continue;
+            }
+            $optionId = (int) ($row['option_id'] ?? 0);
+            $option = ConfigOption::find($optionId);
+            if (! $option instanceof ConfigOption) {
+                continue;
+            }
+            $key = $this->optionKey($option->option_name);
+            if ($key === '') {
+                continue;
+            }
+            if ($option->isQuantity()) {
+                $values[$key] = (string) (int) ($row['qty'] ?? 0);
+            } elseif ($option->isCheckbox()) {
+                $values[$key] = '1';
+            } else {
+                $sub = ConfigOptionSub::find((int) ($row['sub_id'] ?? 0));
+                if ($sub instanceof ConfigOptionSub && (int) $sub->config_id === $optionId) {
+                    $values[$key] = trim(explode('|', (string) $sub->option_name, 2)[0]);
+                }
+            }
+        }
+
+        return $values;
+    }
+
+    /**
+     * Store an acknowledgement bound to the accepted Upgrade and its own loss
+     * set. Several entries may exist (for example a pending product upgrade
+     * and a same-product option upgrade), so one never overwrites another.
+     *
+     * @param  array{backups: bool, private_ipv4: bool}  $losses
+     */
+    private function storeLossConsent(Service $service, Upgrade $upgrade, Product $product, array $losses): void
+    {
+        $entry = [
+            'upgrade_id' => (int) $upgrade->id,
+            'product_id' => (int) $product->id,
+            'backups' => (bool) ($losses['backups'] ?? false),
+            'private_ipv4' => (bool) ($losses['private_ipv4'] ?? false),
+            'at' => now()->getTimestamp(),
+        ];
+
+        $existing = $this->getModuleData($service)['linode_loss_consents'] ?? [];
+        $list = [];
+        if (is_array($existing)) {
+            foreach ($existing as $candidate) {
+                if (is_array($candidate) && ($candidate['upgrade_id'] ?? null) !== $entry['upgrade_id']) {
+                    $list[] = $candidate;
+                }
+            }
+        }
+        $list[] = $entry;
+
+        $this->setModuleData($service, ['linode_loss_consents' => array_slice($list, -10)]);
+    }
+
+    /**
+     * All consent records on a service, including a legacy single record
+     * written before consents were bound to their Upgrade.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function lossConsentEntries(Service $service): array
+    {
+        $data = $this->getModuleData($service);
+        $entries = [];
+
+        $list = $data['linode_loss_consents'] ?? null;
+        if (is_array($list)) {
+            foreach ($list as $entry) {
+                if (is_array($entry)) {
+                    $entries[] = $entry;
+                }
+            }
+        }
+
+        $legacy = $data['linode_loss_consent'] ?? null;
+        if (is_array($legacy) && array_key_exists('product_id', $legacy)) {
+            $entries[] = $legacy;
+        }
+
+        return $entries;
+    }
+
+    /**
+     * The stored acknowledgement, when it is bound to an Upgrade for this
+     * target that has not finished applying.
+     *
+     * A recent timestamp alone is not authority, and a direct admin or API
+     * change is not authorized by a pending upgrade's consent. New records
+     * carry the Upgrade id they were created for; the legacy single record
+     * only binds to a pending product Upgrade created in the same request
+     * (within a small clock window of its timestamp).
+     *
+     * @param  array<string, mixed>  $newPackage
+     * @return array<string, mixed>
+     */
+    private function storedLossConsent(Service $service, array $newPackage): array
+    {
+        $productId = $newPackage['id'] ?? 0;
+        if (! is_int($productId) || $productId <= 0) {
+            return [];
+        }
+
+        foreach ($this->lossConsentEntries($service) as $consent) {
+            $consentedProduct = $consent['product_id'] ?? 0;
+            if (! is_int($consentedProduct) || $consentedProduct <= 0 || $productId !== $consentedProduct) {
+                continue;
+            }
+
+            // Only real booleans may authorize a loss; a hand-edited or
+            // legacy string/array flag fails closed.
+            foreach (['backups', 'private_ipv4'] as $key) {
+                if (! is_bool($consent[$key] ?? null)) {
+                    continue 2;
+                }
+            }
+
+            if ($this->consentMatchesUpgrade($service, $productId, $consent)) {
+                return $consent;
+            }
+        }
+
+        return [];
+    }
+
+    private function consentMatchesUpgrade(Service $service, int $productId, array $consent): bool
+    {
+        if (array_key_exists('upgrade_id', $consent)) {
+            $upgradeId = $consent['upgrade_id'];
+            if (! is_int($upgradeId) || $upgradeId <= 0) {
+                return false;
+            }
+            $upgrade = Upgrade::find($upgradeId);
+            if (! $upgrade || (int) $upgrade->rel_id !== (int) $service->id) {
+                return false;
+            }
+            if ($upgrade->type === 'product') {
+                return $upgrade->status === 'pending'
+                    && (string) $upgrade->new_value === (string) $productId;
+            }
+            if ($upgrade->type === 'configoptions') {
+                if ($upgrade->status !== 'completed' || (int) $service->product_id !== $productId) {
+                    return false;
+                }
+
+                // Only the latest accepted option change may use consent; a
+                // newer option upgrade supersedes an older acknowledgement.
+                $latest = Upgrade::query()
+                    ->where('type', 'configoptions')
+                    ->where('rel_id', $service->id)
+                    ->where('status', 'completed')
+                    ->max('id');
+
+                return (int) $latest === (int) $upgrade->id
+                    && $this->completedOptionUpgradeMatches($service, $upgrade);
+            }
+
+            return false;
+        }
+
+        if (! is_int($consent['at'] ?? null)) {
+            return false;
+        }
+        $at = $consent['at'];
+
+        return Upgrade::query()
+            ->where('type', 'product')
+            ->where('rel_id', $service->id)
+            ->where('status', 'pending')
+            ->where('new_value', (string) $productId)
+            ->get()
+            ->contains(function (Upgrade $upgrade) use ($at): bool {
+                $created = $upgrade->created_at?->getTimestamp();
+
+                return $created !== null && $created >= $at - 5 && $created <= $at + 30;
+            });
+    }
+
+    /**
+     * A completed configoptions Upgrade is only the change being applied
+     * while its accepted selection is still what the service holds; an old
+     * acknowledgement cannot authorize a later unrelated option change.
+     */
+    private function completedOptionUpgradeMatches(Service $service, Upgrade $upgrade): bool
+    {
+        $new = json_decode((string) $upgrade->new_value, true);
+        if (! is_array($new) || ! is_array($new['options'] ?? null)) {
+            return false;
+        }
+
+        $target = $this->payloadValues($new['options']);
+        $current = $this->serviceOptions($service);
+        foreach (['linode_backups', 'linode_private_ip'] as $key) {
+            $then = array_key_exists($key, $target) && $this->optionBool($target, $key, false);
+            $now = array_key_exists($key, $current) && $this->optionBool($current, $key, false);
+            if ($then !== $now) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether changePackage() is applying an Upgrade core already accepted,
+     * so a posted linode_confirm_loss on the later request (e.g. payment) is
+     * not treated as fresh consent.
+     *
+     * @param  array<string, mixed>  $newPackage
+     */
+    private function applyingAcceptedUpgrade(Service $service, array $newPackage): bool
+    {
+        $targetId = $newPackage['id'] ?? 0;
+        if (! is_int($targetId) || $targetId <= 0) {
+            return false;
+        }
+
+        if (Upgrade::query()
+            ->where('type', 'product')
+            ->where('rel_id', $service->id)
+            ->where('status', 'pending')
+            ->where('new_value', (string) $targetId)
+            ->exists()) {
+            return true;
+        }
+
+        if ((int) $service->product_id !== $targetId) {
+            return false;
+        }
+
+        // OptionUpgradeService marks its Upgrade completed before it asks the
+        // module, so match the latest completed change whose selection the
+        // service now holds. No time window: a deferred invoice may be paid
+        // days later, and the accepted selection is the binding fact.
+        $latest = Upgrade::query()
+            ->where('type', 'configoptions')
+            ->where('rel_id', $service->id)
+            ->where('status', 'completed')
+            ->orderByDesc('id')
+            ->first();
+
+        return $latest instanceof Upgrade && $this->completedOptionUpgradeMatches($service, $latest);
+    }
+
+    private function forgetLossConsent(Service $service, array $consent): void
+    {
+        if (! array_key_exists('upgrade_id', $consent)) {
+            $this->forgetModuleData($service, 'linode_loss_consent');
+
+            return;
+        }
+
+        $existing = $this->getModuleData($service)['linode_loss_consents'] ?? [];
+        if (! is_array($existing)) {
+            return;
+        }
+
+        $kept = array_values(array_filter(
+            $existing,
+            fn ($entry) => ! is_array($entry) || ($entry['upgrade_id'] ?? null) !== $consent['upgrade_id']
+        ));
+        if (count($kept) !== count($existing)) {
+            $this->setModuleData($service, ['linode_loss_consents' => $kept]);
+        }
+    }
+
+    /**
+     * The option values the customer picked on the upgrade form, keyed by
+     * option key (the part before "|" in the option name). Only options and
+     * sub-options the product actually offers to customers are read: hidden
+     * rows are ignored exactly as core's ConfigOptionService::groupsFor()
+     * ignores them.
+     *
+     * @return array<string, string>
+     */
+    private function chosenPlanOptions(Product $product): array
+    {
+        $raw = request()->input('plan_options.'.$product->id);
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $chosen = [];
+
+        // A checkbox posts "1" under its option id, not a sub id, so it is
+        // read from the option itself. An unchecked one posts nothing; the
+        // caller tells that from "not shown" with planOptionsSubmitted().
+        $options = ConfigOption::query()
+            ->whereIn('id', array_map('intval', array_keys($raw)))
+            ->where('hidden', false)
+            ->whereHas('group.productLinks', fn ($query) => $query->where('product_id', $product->id))
+            ->get()
+            ->keyBy('id');
+
+        foreach ($raw as $optionId => $value) {
+            $option = $options->get((int) $optionId);
+            if (! $option instanceof ConfigOption) {
+                continue;
+            }
+
+            $key = $this->optionKey($option->option_name);
+            if ($key === '') {
+                continue;
+            }
+
+            if ($option->isCheckbox()) {
+                $on = is_scalar($value) && $this->optionBool([$key => $value], $key, false);
+                $chosen[$key] = $on ? '1' : '0';
+
+                continue;
+            }
+
+            if (! is_scalar($value) || (int) $value <= 0 || array_key_exists($key, $chosen)) {
+                continue;
+            }
+
+            $sub = ConfigOptionSub::query()
+                ->where('id', (int) $value)
+                ->where('config_id', $option->id)
+                ->where('hidden', false)
+                ->first();
+            if (! $sub instanceof ConfigOptionSub) {
+                continue;
+            }
+
+            $chosen[$key] = trim(explode('|', (string) $sub->option_name, 2)[0]);
+        }
+
+        return $chosen;
+    }
+
+    /**
+     * Whether core showed this product's option block and the customer
+     * submitted it. plan_options_shown[<product id>] is a hidden field
+     * inside the block, enabled together with its controls when the package
+     * is picked, so its presence separates a submitted form from a GET.
+     */
+    private function planOptionsSubmitted(Product $product): bool
+    {
+        return request()->isMethod('post') && request()->has('plan_options_shown.'.$product->id);
+    }
+
+    /** Whether the product links a visible option with this key. */
+    private function productHasOption(Product $product, string $key): bool
+    {
+        return ConfigOption::query()
+            ->where('hidden', false)
+            ->where('option_name', 'like', $key.'|%')
+            ->whereHas('group.productLinks', fn ($query) => $query->where('product_id', $product->id))
+            ->exists();
+    }
+
+    private function optionKey(?string $name): string
+    {
+        return strtolower(trim(explode('|', (string) $name, 2)[0]));
     }
 
     /**
@@ -3844,11 +5735,11 @@ final class LinodeModule extends AbstractServerModule implements
                 'IPv6:      '.($data['ipv6'] ?: '—'),
                 '',
                 'Root user: root',
-                $data['root_credential'] !== '' ? 'The root password is: '.$data['root_credential'] : 'Ask support for the root password.',
+                'Root password: use the "Reset root password" action on your service page if you do not have it.',
                 '',
                 'Manage your server: '.$data['service_url'],
                 '',
-                'Please store this in a safe place; it is also shown on your service page.',
+                'Your server details are also on your service page.',
             ];
 
             Mail::raw(implode("\n", $lines), function ($mail) use ($email, $service, $brand) {
@@ -3860,10 +5751,11 @@ final class LinodeModule extends AbstractServerModule implements
     }
 
     /**
-     * A reinstall's new root password is mailed, not flashed on the page: the
-     * flash message is written to the module log, a mailbox is not.
+     * A reinstall's root password is stored on the service, never mailed:
+     * mail is retained and forwarded, and the module log keeps the message.
+     * The customer can set a new one from the service page.
      */
-    private function sendRebuildEmail(Service $service, string $image, string $password): void
+    private function sendRebuildEmail(Service $service, string $image): void
     {
         try {
             $email = $service->client?->email;
@@ -3880,11 +5772,11 @@ final class LinodeModule extends AbstractServerModule implements
                 'Image:     '.$this->imageLabel($image),
                 '',
                 'Root user: root',
-                'The new root password is: '.$password,
+                'The new root password is saved on the service. Use "Reset root password" on your service page if you need a new one.',
                 '',
                 'Manage your server: '.route('client.services.show', $service),
                 '',
-                'Please store this in a safe place.',
+                'Your server details are also on your service page.',
             ];
 
             Mail::raw(implode("\n", $lines), function ($mail) use ($email, $service, $brand) {

@@ -11,13 +11,16 @@ change to the module, not an aspirational process.
 | File | Role |
 |---|---|
 | `LinodeModule.php` | The PNLCS server module: lifecycle (create, suspend, unsuspend, terminate, renew, password, package), usage provider, staff/customer panels, product card, region/OS curation |
-| `LinodeClient.php` | Thin Linode API v4 client (token, retries on 429, small result arrays, no exceptions) |
+| `LinodeClient.php` | Thin Linode API v4 client (token, 429 returned with `Retry-After` for the queue, small result arrays, no exceptions) |
 | `LinodeCatalog.php` | Regions, instance types and deployable images from the API |
 | `StorePlans.php` | Cached public plan limits and option labels for store cards |
-| `hooks.php` | Admin hostname default and Linode product checkout enhancements |
+| `hooks.php` | Admin hostname default, admin edit-form consent checkbox, upgrade consent guards and Linode product checkout enhancements |
 | `pnlcs.json` | Module manifest (name, version, requires) |
 | `resources/views/*.blade.php` | Admin, client and product panels, checkout OS cards, wizard and the interactive region map (`checkout-region-map*.{blade.php,svg}`) |
-| `tests/LinodeModuleTest.php` | The PHPUnit suite |
+| `tests/LinodeModuleTest.php` | The module PHPUnit suite (provisioning, lifecycle, panels, billing, checkout) |
+| `tests/LinodeShellTest.php` | The web-console PHPUnit suite (host-key pinning, command parsing, route authorization) |
+| `tests/LinodeLossGuardTest.php` | The consent/loss-guard parsing suite (strict acknowledgement values, target IDs, stored flags; includes DB-free cases) |
+| `tests/LinodeTransferBillingTest.php` | The database-free transfer-ledger suite (month evidence, floor absorption, rollover, per-rate buckets, legacy migration) |
 | `phpunit.xml` | Self-contained test configuration |
 
 The module is a drop-in folder: `modules/Servers/Linode` inside a PNLCS
@@ -113,15 +116,15 @@ cd <session>\files\pnlcs-main
 20-90 seconds.
 
 **Every HTTP call is faked** with `Http::fake()` - no Linode token is needed
-and no request leaves the machine. `Http::preventStrayRequests()` in `setUp()`
+and no request leaves the machine. The shell tests also substitute the SSH
+transport, so no socket is opened. `Http::preventStrayRequests()` in `setUp()`
 makes an unexpected request fail loudly instead of going out.
 
 ---
 
 ## 5. What the suite covers
 
-`tests/LinodeModuleTest.php` (157 tests at the time of writing), grouped by
-area:
+`tests/LinodeModuleTest.php`, `tests/LinodeShellTest.php`, `tests/LinodeLossGuardTest.php` and `tests/LinodeTransferBillingTest.php` — **226 tests / 1,218 assertions** in the current full run on a disposable MariaDB 3308, grouped by area:
 
 - **Platform contracts**: module loads, manifest (port 443, token credential,
   usage provider), metrics declaration, `pnlcs.json` shape.
@@ -132,8 +135,38 @@ area:
 - **Lifecycle**: suspend/unsuspend/terminate (404 = gone), password, resize.
 - **Usage**: pagination, specs and transfer, snapshot in bytes, CPU and
   network in/out from stats, legacy billing columns.
-- **Transfer overage**: exact-rate charges, the $5 threshold, billing at the
-  allowance reset, no double billing, failure keeps the state retryable.
+- **Transfer overage**: exact-rate charges, the $5 threshold, pending/rate
+  buckets, mixed-rate descriptions, fractional byte repeats, and failure keeps
+  the state retryable. Ledger transitions are covered database-free in
+  `tests/LinodeTransferBillingTest.php`: gradual same-month recovery and floor
+  absorption, stale unchanged data at a UTC month boundary, pre-boundary drops
+  kept conservative, a genuine month rollover after two fresh low samples
+  (including usage below the old floor and a confirming reading already over
+  quota), consecutive months below the old peak, old-counter return under the
+  same-month floor, legacy GB migration (pending reconstructed from seen minus
+  billed minus quota, stale due cents ignored, missing legacy rate attribution,
+  missing observation month anchored conservatively) and rate buckets carried
+  across a period transition. `tests/LinodeModuleTest.php` exercises the hourly
+  poll, threshold and confirmed-reset settlement, rate changes, failure
+  retryability and the simulated UTC month-crossover path.
+- **Data-loss consent**: `packageChangeProblems()` blocks losing Backups or
+  the Private IPv4 until acknowledged, and the acknowledgement is kept for
+  the post-payment apply; a direct `changePackage()` without it sends no
+  cancel/release call. The admin service edit-form hook (`AdminAreaFooterOutput`
+  on `GET admin/services/*`) adds the same acknowledgement checkbox only for
+  active or suspended Linode services with an active server and product, and
+  leaves other services untouched. The `Upgrade::creating` guard refuses an
+  unacknowledged same-product option loss before the upgrade row or invoice is
+  created, while `Upgrade::created` binds consent to the accepted upgrade
+  (product or configoptions) as a per-upgrade bound entry without overwriting
+  pending consent.
+- **Loss-guard parsing**: per-option acknowledgements accept only `1`/true;
+  `false`, `no` and nested arrays are rejected; stored consents require matching
+  target IDs and strict boolean flags. Focused run: 15 tests / 99 assertions;
+  the 10 new tests include 4 DB-free tests with 49 assertions.
+- **Web console**: SSH host-key pinning before login, RSA algorithm
+  canonicalization, refusal of malformed or changed keys, public-IPv4-only
+  hosts, and the route's ownership/product/server guards.
 - **Customer/staff actions**: the button list per status, boot/power,
   snapshots, restore, reinstall (opaque image tokens, allow-list), rename and
   domain sync, rDNS set/reset/ownership.
@@ -167,14 +200,14 @@ a word was caught.
 ## 7. Packaging
 
 The dist zip is named after the module version in `pnlcs.json`
-(`linode-server-module-<version>.zip`), so every build stays identifiable and
+(`linode-server-module-v<version>.zip`), so every build stays identifiable and
 a previous release is never overwritten. Read the version first, then build:
 
 ```powershell
 $version = (Get-Content modules\Servers\Linode\pnlcs.json | ConvertFrom-Json).version
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $src = 'modules\Servers\Linode'
-$zipPath = "dist\linode-server-module-$version.zip"
+$zipPath = "dist\linode-server-module-v$version.zip"
 if (Test-Path $zipPath) { throw "Refusing to overwrite $zipPath" }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
 Get-ChildItem $src -Recurse -File | Where-Object { $_.FullName -notmatch '\\\.mimosa\\' } | ForEach-Object {
@@ -194,7 +227,7 @@ parses too:
 ```
 
 Every change to the module ends with: lint, full suite, version bump in
-`pnlcs.json`, and a new `dist/linode-server-module-<version>.zip` (a fresh
+`pnlcs.json`, and a new `dist/linode-server-module-v<version>.zip` (a fresh
 file per version - never edit or overwrite an existing dist zip).
 
 ---
@@ -205,4 +238,4 @@ file per version - never edit or overwrite an existing dist zip).
 2. Full suite green (new behaviour covered by a test that fails without it).
 3. README updated when behaviour or setup changes.
 4. `pnlcs.json` version bumped and valid JSON.
-5. `dist/linode-server-module-<version>.zip` built from the current module folder.
+5. `dist/linode-server-module-v<version>.zip` built from the current module folder.

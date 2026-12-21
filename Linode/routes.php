@@ -9,7 +9,7 @@ use Modules\Servers\Linode\Http\Controllers\ShellController;
  * name prefix are declared here rather than inherited from routes/client.php.
  */
 Route::prefix('client')
-    ->middleware(['web', 'banned.ip', 'client.permission', 'auth', '2fa', 'throttle:60,1'])
+    ->middleware(['web', 'banned.ip', 'client.permission', 'auth', '2fa', 'throttle:30,1'])
     ->name('client.')
     ->group(function () {
         Route::post('services/{service}/vps/shell', [ShellController::class, 'exec'])

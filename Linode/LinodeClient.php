@@ -49,18 +49,10 @@ final class LinodeClient
                 $request = $request->withHeaders($headers);
             }
 
+            // A rate limit is never retried here: the caller gets the 429
+            // with Linode's Retry-After, so the queue can honour it instead
+            // of a web request sleeping and holding a PHP worker.
             $response = $this->send($request, $method, $url, $body, $query);
-
-            // One retry on a rate limit: Linode answers 429 with a Retry-After
-            // header, and an impatient retry only deepens the limit.
-            if ($response->status() === 429) {
-                $header = $response->header('Retry-After');
-                $wait = is_numeric($header) ? (int) $header : 1;
-                if ($wait > 0 && $wait <= 5) {
-                    sleep($wait);
-                }
-                $response = $this->send($request, $method, $url, $body, $query);
-            }
 
             $json = $response->json();
             $json = is_array($json) ? $json : [];
@@ -80,13 +72,15 @@ final class LinodeClient
 
             return $this->failure($response->status(), $this->messageFor($response->status(), $errors), $errors, $retryAfter);
         } catch (ConnectionException $e) {
-            Log::warning('Linode API connection failed', ['path' => $path, 'reason' => $e->getMessage()]);
+            Log::warning('Linode API connection failed', ['path' => $path, 'exception' => $e::class]);
 
             return $this->failure(0, 'Could not reach the API. Check the server connection and try again.');
         } catch (\Throwable $e) {
-            Log::error('Linode API request failed', ['path' => $path, 'reason' => $e->getMessage()]);
+            // The raw exception can carry request internals (a URL, a body
+            // fragment). Callers get a stable message; the class is logged.
+            Log::error('Linode API request failed', ['path' => $path, 'exception' => $e::class]);
 
-            return $this->failure(0, $e->getMessage());
+            return $this->failure(0, 'The API request failed unexpectedly. Try again, or contact support if it keeps happening.');
         }
     }
 

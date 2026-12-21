@@ -3,7 +3,7 @@
     "type": "server",
     "class": "Modules\\Servers\\Linode\\LinodeModule",
     "provider": "Modules\\Servers\\Linode\\LinodeServiceProvider",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "display_name": "Linode (Akamai)",
     "description": "Sell and provision Linode compute instances through the Linode API v4.",
     "author": { "name": "GVPS" },
