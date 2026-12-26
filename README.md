@@ -17,7 +17,6 @@ Version 1.0.3 · Author GVPS · Requires PNLCS 1.36-1.x (1.40.0 supported) · PH
 - [Transfer overage and usage](#transfer-overage-and-usage)
 - [Billing caveat](#billing-caveat)
 - [Service pages](#service-pages)
-- [Tests](#tests)
 - [Version and changelog](#version-and-changelog)
 
 ## Requirements
