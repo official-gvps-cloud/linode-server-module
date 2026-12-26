@@ -2,7 +2,7 @@
 
 Sell and provision Linode compute instances from PNLCS: create, suspend, unsuspend, terminate, resize, reset the root password, power control and backup snapshots from the service pages, plus usage metrics and a client-area instance card. The module is built on the PNLCS module platform: the server form, credentials, product card, panels and usage tiles are declared by the module itself, so nothing in the PNLCS core is edited.
 
-Version 1.0.2 · Author GVPS · Requires PNLCS 1.36-1.x · PHP 8.4
+Version 1.0.3 · Author GVPS · Requires PNLCS 1.36-1.x (1.40.0 supported) · PHP 8.4
 
 ## Contents
 
@@ -26,6 +26,15 @@ Version 1.0.2 · Author GVPS · Requires PNLCS 1.36-1.x · PHP 8.4
 - PHP 8.4.
 - A Linode account and a Linode Personal Access Token.
 - No `composer install`: the module uses Laravel's HTTP client and the classes PNLCS already ships.
+
+### PNLCS 1.40.0 compatibility
+
+- A product priced by its options (`priced_by_options`) keeps the core store card's **from** price instead of having it rewritten to `$0.00`; its option pickers still update the configure link.
+- The product card warnings use PNLCS's `alert alert-warning` classes, so the admin dark theme remaps text and background together.
+- The core `client.services.usage` route is given `throttle:30,1`. `snapshot()` also wraps its three provider reads in a non-blocking cache lock: concurrent requests get the last snapshot, and when all three reads fail a 15-second negative result is cached so repeated parallel page views do not exhaust the shared provider limit.
+- The checkout root-password field is removed from repopulated old input before the core custom-fields partial reads it: the module registers a view creator on the partial, whose `old()` call runs while the configure page's content section is captured — before the layout's head hook could clean the session. A standalone script masks the field independently of the checkout wizard.
+- The reinstall form says a blank password is generated and saved on the service (reset from the service page), matching the reinstall email, which never contains the password.
+- Retrying an interrupted plan change uses only the stored marker consent (`backups_intent`, `private_ip_intent`), never the live service options.
 
 ## Install
 
@@ -126,7 +135,7 @@ The OS cards keep the original **Operating system** select for pricing and submi
 
 The **Store URL** field on the Linode card edits the product's slug - the segment after `/client/store/configure/`. PNLCS derives it from the product name and has no admin field for it, so a renamed product can keep an old URL. The value is sanitized and made unique (`-2`, `-3`, ...) when another product already uses it, and old links stop working when it changes.
 
-The order answers are read when the instance is built: a supplied root password (at least 10 characters with letters and numbers) is used instead of a generated one, SSH keys are installed with the product's, backups and private IPv4 follow the customer's choice, and the hostname wins over the service domain. The plain-text password answer is deleted once the password is stored encrypted on the service.
+The order answers are read when the instance is built: a supplied root password (at least 10 characters with letters and numbers) is used instead of a generated one, SSH keys are installed with the product's, backups and private IPv4 follow the customer's choice, and the hostname wins over the service domain. The plain-text password answer is deleted once the password is stored encrypted on the service. On the configure page a view creator strips the root-password question from old input before the core partial's `old()` call, so a validation redirect never renders the password in clear text; a standalone mask script works independently of the checkout wizard.
 
 ## What the module does
 
@@ -182,7 +191,7 @@ The service page shows live tiles fed by PNLCS's usage endpoint (`livePayload` �
 
 Every declared metric is returned even when Linode has no reading. A newly created instance has no readings for about 15 minutes, and the tiles show "—" until then. Swap I/O at `0` is a real reading (swap not in use), not a missing one.
 
-The hourly poll (`pnlcs:usage-polling`) feeds the transfer and billing columns and the staff strip; the live endpoint feeds the tiles each time the page opens. Because the module declares a usage provider, PNLCS calls `snapshot()` per active service instead of `usageUpdate()` — so the record sync (status, addresses, specs, disk limit), the activity/snapshot/catalog cache warm and the transfer-overage billing ride along in `snapshot()`, guarded to once an hour per service. A response without an `io` series leaves a warning in the log (`Linode stats response has no io series`) rather than two permanently blank tiles.
+The hourly poll (`pnlcs:usage-polling`) feeds the transfer and billing columns and the staff strip; the live endpoint feeds the tiles each time the page opens. Because the module declares a usage provider, PNLCS calls `snapshot()` per active service instead of `usageUpdate()` — so the record sync (status, addresses, specs, disk limit), the activity/snapshot/catalog cache warm and the transfer-overage billing ride along in `snapshot()`, guarded to once an hour per service. A response without an `io` series leaves a warning in the log (`Linode stats response has no io series`) rather than two permanently blank tiles. The live route is throttled, an in-flight lock coalesces concurrent snapshot reads (losing requests return the last snapshot), and an all-failed read is negatively cached for 15 seconds.
 
 ## Transfer overage and usage
 
@@ -237,9 +246,17 @@ cd modules/Servers/Linode
 ../../../vendor/bin/phpunit -c phpunit.xml
 ```
 
-The suite covers `LinodeModuleTest`, `LinodeShellTest`, `LinodeLossGuardTest` and `LinodeTransferBillingTest` (about 254 test methods, including the host-key confirmation and expected-fingerprint flow, the package-change marker and retry, transfer corroboration/re-baseline/legacy-rate recovery, and the store-specs warm); the current full run passes on a disposable MariaDB 3308 database. `phpunit.xml` bootstraps the PNLCS install's `vendor/autoload.php`, sets `APP_ENV=testing`, and every HTTP and SSH call is faked, so no API token is needed. The default configuration uses in-memory SQLite; on PNLCS 1.38, whose core migrations contain MySQL-only SQL, point `DB_CONNECTION=mysql` at a disposable test database instead (see `test-suite.md`).
+The suite covers `LinodeModuleTest`, `LinodeShellTest`, `LinodeLossGuardTest` and `LinodeTransferBillingTest` (271 test methods, including the host-key confirmation and expected-fingerprint flow, the package-change marker and retry, transfer corroboration/re-baseline/legacy-rate recovery, and the store-specs warm); PNLCS 1.40.0 is supported alongside 1.36-1.39, including products priced by their options, the admin dark theme and the unthrottled core usage route the module now throttles. `phpunit.xml` bootstraps the PNLCS install's `vendor/autoload.php`, sets `APP_ENV=testing`, and every HTTP and SSH call is faked, so no API token is needed. The default configuration uses in-memory SQLite; on PNLCS 1.38, whose core migrations contain MySQL-only SQL, point `DB_CONNECTION=mysql` at a disposable test database instead (see `test-suite.md`).
 
 ## Version and changelog
+
+**1.0.3** (2026-12-26)
+
+- PNLCS 1.40.0 compatibility: a product priced by its options keeps the core store card's **from** price instead of having it rewritten to `$0.00` (the store card's base stays null, guarded with `method_exists` so PNLCS 1.36-1.39 keep working), and the product card warnings (catalog error and "PNLCS's built-in overage is also enabled") use the core `alert alert-warning` classes so the admin dark theme remaps their text and background together.
+- Security: a staff **Retry pending plan change** runs only the stored marker consent (`backups_intent` / `private_ip_intent`) — the live service options are no longer passed to the apply steps, so a retry cannot enable or disable Backups or the Private IPv4 address against what the customer acknowledged. Every customer- and staff-facing action — suspend, unsuspend, terminate, password reset, plan change, refresh, rename, password, rdns, rescue, snapshot, restore, rebuild, power, re-baseline, retry — and the live usage snapshot check `instanceId()` before `getServer()`, and an unprovisioned service lists no customer actions and is never bound to a server (only `create()`, the provisioning path itself, picks a server), so no request can bind a Linode server outside provisioning's placement and capacity checks.
+- Security: the live usage path wraps its three provider reads in a non-blocking cache lock (concurrent requests get the last snapshot), negatively caches an all-failed read for 15 seconds, and the core `client.services.usage` route — unthrottled in PNLCS — is given `throttle:30,1` by the module.
+- Security: on the configure page the root-password question is removed from repopulated old input by a view creator registered on the core custom-fields partial — its `old()` call runs while the page's content section is captured, before the layout's head hook could clean the session — so a validation redirect never renders the password in clear text; the head hook cleans the session as a second layer and a standalone script masks the field independently of the checkout wizard. The field keeps core's text type because PNLCS has no password custom-field type. The reinstall form says a blank password is generated and saved on the service (reset from the service page), matching the reinstall email, which never contains it.
+- Docs and tests: the suite is documented at 271 test methods, with PNLCS 1.40.0 supported alongside 1.36-1.39.
 
 **1.0.2**
 

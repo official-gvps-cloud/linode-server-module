@@ -403,6 +403,7 @@ add_hook('ClientAreaHeadOutput', 10, function () {
     // The order questions' descriptions are stored on the fields but the core
     // checkout partial does not print them; show them under each control.
     $fieldHints = [];
+    $rootPasswordIds = [];
     $product = request()->route('product');
     if (! $product instanceof \App\Models\Product || $product->server_type !== 'linode') {
         return '';
@@ -412,11 +413,33 @@ add_hook('ClientAreaHeadOutput', 10, function () {
         if ($description !== '') {
             $fieldHints[(int) $field->id] = $description;
         }
+        if (in_array($field->field_name, ['Root password', 'linode_root_password'], true)) {
+            $rootPasswordIds[] = (int) $field->id;
+        }
+    }
+
+    // A validation redirect (CartController's withInput()) would otherwise
+    // repopulate the root password into the custom-field HTML. The module's
+    // view creator on client.partials.custom-fields strips it before that
+    // partial's old() call (Blade captures the content section before this
+    // head hook runs); this second pass keeps the session clean for any
+    // other render that reads the flashed input.
+    if ($rootPasswordIds !== [] && app()->bound('session') && session()->has('_old_input')) {
+        $oldInput = session()->get('_old_input');
+        if (is_array($oldInput) && is_array($oldInput['custom_fields'] ?? null)) {
+            foreach ($rootPasswordIds as $id) {
+                unset($oldInput['custom_fields'][$id], $oldInput['custom_fields'][(string) $id]);
+            }
+            session()->put('_old_input', $oldInput);
+        }
     }
 
     return view()->file(__DIR__.'/resources/views/checkout-os-cards.blade.php', [
         'logos' => is_file($logos) ? require $logos : [],
         'fieldHints' => $fieldHints,
     ])->render().view()->file(__DIR__.'/resources/views/checkout-wizard.blade.php')->render()
-        .view()->file(__DIR__.'/resources/views/checkout-region-map.blade.php')->render();
+        .view()->file(__DIR__.'/resources/views/checkout-region-map.blade.php')->render()
+        .view()->file(__DIR__.'/resources/views/checkout-root-password.blade.php', [
+            'rootPasswordIds' => $rootPasswordIds,
+        ])->render();
 });

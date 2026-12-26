@@ -21,9 +21,9 @@
         </div>
 
         @if($catalogError)
-            <p style="font-size:12px;color:#9a6700;background:#fff8c5;border:1px solid #eac54f;border-radius:6px;padding:8px 10px;margin:0 0 12px;">
+            <div class="alert alert-warning" role="alert" style="font-size:12px;border-radius:6px;padding:8px 10px;margin:0 0 12px;">
                 {{ $catalogError }}
-            </p>
+            </div>
         @endif
 
         <div class="linode-admin-grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 18px;align-items:start;">
@@ -136,9 +136,9 @@
             </div>
             <div style="font-size:11px;color:#888;margin-top:6px;">Linode bills transfer overage by region - if you offer several, enter the highest cost among them (the region list is above). The module raises a PNLCS charge at this rate once the unbilled overage reaches ${{ number_format(5, 0) }} (the remainder is billed when the monthly allowance resets). PNLCS's own per-MB overage cannot express rates below $0.1024/GB, so it is not used for this.</div>
             @if(!empty($coreOverageEnabled))
-            <div style="font-size:11px;color:#b45309;background:#fff8c5;border:1px solid #eac54f;border-radius:6px;padding:8px;margin-top:8px;">
+            <div class="alert alert-warning" role="alert" style="font-size:11px;border-radius:6px;padding:8px;margin:8px 0 0;">
                 <div style="font-weight:600;">PNLCS's built-in overage is also enabled on this product{{ !empty($coreOverageRateGb) ? ' ($'.number_format((float) $coreOverageRateGb, 4, '.', '').'/GB recorded)' : '' }} - it bills the same transfer again.</div>
-                <label style="display:flex;align-items:center;gap:6px;font-weight:400;cursor:pointer;margin-top:6px;color:#7c4a03;">
+                <label style="display:flex;align-items:center;gap:6px;font-weight:400;cursor:pointer;margin-top:6px;color:inherit;">
                     <input type="checkbox" name="disable_core_overage" value="1"> Turn off PNLCS's built-in overage (save to apply)
                 </label>
             </div>

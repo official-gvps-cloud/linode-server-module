@@ -932,7 +932,7 @@
                     @endforeach
                 </div>
                 @endif
-                <input type="password" name="new_password" minlength="10" autocomplete="new-password" placeholder="New root password (blank = generated + emailed)" class="form-control" style="max-width:320px;">
+                <input type="password" name="new_password" minlength="10" autocomplete="new-password" placeholder="New root password (blank = generated and saved on the service; reset from the service page)" class="form-control" style="max-width:320px;">
                 <input type="text" name="confirm" placeholder="Type {{ $confirmWord }} to confirm" class="form-control" style="max-width:260px;" required>
                 <button type="submit" class="btn btn-danger btn-sm">Reinstall server</button>
             </form>

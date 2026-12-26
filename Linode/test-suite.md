@@ -124,7 +124,7 @@ makes an unexpected request fail loudly instead of going out.
 
 ## 5. What the suite covers
 
-`tests/LinodeModuleTest.php`, `tests/LinodeShellTest.php`, `tests/LinodeLossGuardTest.php` and `tests/LinodeTransferBillingTest.php` — **226 tests / 1,218 assertions** in the current full run on a disposable MariaDB 3308, grouped by area:
+`tests/LinodeModuleTest.php`, `tests/LinodeShellTest.php`, `tests/LinodeLossGuardTest.php` and `tests/LinodeTransferBillingTest.php` — **271 test methods** (the exact assertion total is updated from the next full run on PNLCS 1.40.0), grouped by area:
 
 - **Platform contracts**: module loads, manifest (port 443, token credential,
   usage provider), metrics declaration, `pnlcs.json` shape.

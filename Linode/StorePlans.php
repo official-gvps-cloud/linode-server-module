@@ -38,6 +38,7 @@ final class StorePlans
             $plan = $plans[$type] ?? [];
             $cycles = $product->pricedCycles($currency?->id);
             $cycle = array_key_first($cycles) ?: 'monthly';
+            $pricedByOptions = method_exists($product, 'pricedByOptions') && $product->pricedByOptions();
             $features = [];
             $prices = [];
             foreach ($product->configOptionGroups as $group) {
@@ -67,9 +68,17 @@ final class StorePlans
                 }
             }
             if ($rows) {
+                // A product priced by its options has no price of its own:
+                // its 0 is not a "$0.00" plan price, and the core card shows
+                // the option-based "from" price. Leave that price node alone
+                // (the option pickers still update the configure link).
+                $base = ! $pricedByOptions && isset($cycles[$cycle]) && $product->pay_type !== 'free'
+                    ? display_price($cycles[$cycle])
+                    : null;
+
                 $cards[route('client.store.configure', $product, false)] = [
                     'rows' => $rows,
-                    'base' => isset($cycles[$cycle]) && $product->pay_type !== 'free' ? display_price($cycles[$cycle]) : null,
+                    'base' => $base,
                     'prices' => $prices,
                 ];
             }

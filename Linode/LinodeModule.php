@@ -83,6 +83,10 @@ final class LinodeModule extends AbstractServerModule implements
      */
     private const ORDER_FIELDS = [
         'hostname' => ['name' => 'Hostname', 'legacy' => 'linode_hostname', 'type' => 'text', 'hint' => 'The name given to the instance. When empty, the service domain is used.'],
+        // PNLCS has no server-side password custom-field type (its partial
+        // renders every unknown type as text). Keep the allowed text type; the
+        // configure hook masks this field independently of checkout-wizard and
+        // strips its old input before the partial renders.
         'root_password' => ['name' => 'Root password', 'legacy' => 'linode_root_password', 'type' => 'text', 'hint' => 'Leave empty to have one generated.'],
         'ssh_keys' => ['name' => 'SSH public keys', 'legacy' => 'linode_ssh_keys', 'type' => 'textarea', 'hint' => 'One key per line.'],
         'user_data' => ['name' => 'Cloud-init user data', 'legacy' => 'linode_user_data', 'type' => 'textarea', 'hint' => 'Advanced: cloud-config run on first boot.'],
@@ -572,14 +576,14 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function suspend(Service $service, string $reason = ''): array
     {
-        $server = $this->getServer($service);
-        if (! $server) {
-            return $this->fail('No server is configured.', 'NO_SERVER', false);
-        }
-
         $id = $this->instanceId($service);
         if ($id === null) {
             return $this->fail('This service has no instance id.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
+            return $this->fail('No server is configured.', 'NO_SERVER', false);
         }
 
         $api = $this->client($server);
@@ -606,14 +610,14 @@ final class LinodeModule extends AbstractServerModule implements
 
     public function unsuspend(Service $service): array
     {
-        $server = $this->getServer($service);
-        if (! $server) {
-            return $this->fail('No server is configured.', 'NO_SERVER', false);
-        }
-
         $id = $this->instanceId($service);
         if ($id === null) {
             return $this->fail('This service has no instance id.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
+            return $this->fail('No server is configured.', 'NO_SERVER', false);
         }
 
         $api = $this->client($server);
@@ -640,16 +644,19 @@ final class LinodeModule extends AbstractServerModule implements
 
     public function terminate(Service $service): array
     {
-        $server = $this->getServer($service);
-        if (! $server) {
-            return $this->fail('No server is configured.', 'NO_SERVER', false);
-        }
-
         $id = $this->instanceId($service);
+
         if ($id === null) {
+            // No instance was ever built: leave the server unbound instead of
+            // letting getServer() pick one outside provisioning.
             $service->forceFill(['status' => 'terminated', 'termination_date' => now()])->save();
 
             return $this->ok($service, 'No instance to delete; service marked terminated.');
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
+            return $this->fail('No server is configured.', 'NO_SERVER', false);
         }
 
         $result = $this->client($server)->delete("linode/instances/{$id}");
@@ -678,14 +685,14 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function changePassword(Service $service, string $newPassword): array
     {
-        $server = $this->getServer($service);
-        if (! $server) {
-            return $this->fail('No server is configured.', 'NO_SERVER', false);
-        }
-
         $id = $this->instanceId($service);
         if ($id === null) {
             return $this->fail('This service has no instance id.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
+            return $this->fail('No server is configured.', 'NO_SERVER', false);
         }
 
         if (! $this->passwordLooksValid($newPassword)) {
@@ -706,14 +713,14 @@ final class LinodeModule extends AbstractServerModule implements
 
     public function changePackage(Service $service, array $newPackage): array
     {
-        $server = $this->getServer($service);
-        if (! $server) {
-            return $this->fail('No server is configured.', 'NO_SERVER', false);
-        }
-
         $id = $this->instanceId($service);
         if ($id === null) {
             return $this->fail('This service has no instance id.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
+            return $this->fail('No server is configured.', 'NO_SERVER', false);
         }
 
         $cfg = $newPackage;
@@ -1005,9 +1012,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRetryPackageChange(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -1034,7 +1045,10 @@ final class LinodeModule extends AbstractServerModule implements
             return $this->fail('Could not read the instance before retrying the package change: '.$live['error'], $this->errorCodeFor($live), $this->isRetryableStatus($live['status']), $live['retry_after'] ?? null);
         }
 
-        return $this->applyPackageSteps($service, $server, $id, $cfg, $this->serviceOptions($service), $live, $api, $migration);
+        // Only the stored consent decides what the interrupted change does:
+        // the live service options may have been edited since and must not
+        // override the marker's backups_intent / private_ip_intent.
+        return $this->applyPackageSteps($service, $server, $id, $cfg, [], $live, $api, $migration);
     }
 
     /**
@@ -1088,9 +1102,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRebaselineTransfer(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -1319,9 +1337,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function snapshot(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return [];
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return [];
         }
 
@@ -1330,102 +1352,129 @@ final class LinodeModule extends AbstractServerModule implements
         // The live endpoint calls this on every page view and the hourly poll
         // calls it again per service. A very short cache coalesces those
         // bursts, but only once the hourly bookkeeping for this service is
-        // done - otherwise the next call must still run it.
+        // done - otherwise the next call must still run it. A short negative
+        // cache stops repeated provider calls while every endpoint is failing.
         $cacheKey = 'linode_usage_snapshot_'.$service->id;
+        $negativeKey = $cacheKey.'_negative';
         $cached = Cache::get($cacheKey);
         if (is_array($cached) && Cache::has('linode_poll_'.$service->id)) {
             return $cached;
         }
-
-        $instance = $api->get("linode/instances/{$id}");
-        $transfer = $api->get("linode/instances/{$id}/transfer");
-        $stats = $api->get("linode/instances/{$id}/stats");
-
-        if (! $instance['ok'] && ! $transfer['ok'] && ! $stats['ok']) {
+        if (Cache::has($negativeKey)) {
             return [];
         }
 
-        // The platform's hourly poll calls this method for a module that
-        // declares a usage provider - it never calls usageUpdate() then, so
-        // the record sync, activity/snapshot warming and transfer billing
-        // have to ride along here. The guard keeps the live-usage endpoint
-        // (same method, once per page view) from repeating that work.
-        $this->refreshHourlyState($service, $server, $instance, $transfer, $stats);
-
-        $specs = $instance['ok'] ? (array) ($instance['data']['specs'] ?? []) : [];
-        $snapshot = [];
-
-        // Every declared metric is always returned, with null while Linode has
-        // no reading (a new instance reports no stats for ~15 minutes): the
-        // customer strip redraws only what it gets, so a missing key removed
-        // the tile instead of showing it as waiting.
-        // The stats endpoint's body is {data: {cpu, netv4, netv6, io}, title}:
-        // the series live one level below the response's own data key. The
-        // published schema describes the inner object instead, so an
-        // unwrapped body is read too.
-        $statsBody = [];
-        if ($stats['ok']) {
-            $body = (array) $stats['data'];
-            $statsBody = is_array($body['data'] ?? null) ? $body['data'] : $body;
-        }
-
-        $cpu = null;
-        if ($statsBody !== []) {
-            // The latest reading of Linode's 24-hour series, in percent.
-            $reading = $this->lastReading((array) ($statsBody['cpu'] ?? []));
-            if ($reading !== null) {
-                $cpu = round($reading, 1);
+        // Parallel page views must not all ask the provider: a non-blocking
+        // lock elects one fetcher, and losing requests are served the last
+        // known snapshot (or nothing when there is none yet).
+        try {
+            $lock = Cache::lock('linode_usage_snapshot_'.$service->id.'.lock', 30);
+            if (! $lock->get()) {
+                return is_array($cached) ? $cached : [];
             }
-        }
-        $snapshot['cpu'] = ['used' => $cpu, 'limit' => 100];
-
-        // Public network throughput, both IP versions, in kbit/s. The
-        // platform stores whole numbers, so the finer unit is used.
-        foreach (['in' => 'network_in', 'out' => 'network_out'] as $direction => $key) {
-            $v4 = $this->latestBits($statsBody, 'netv4', $direction);
-            $v6 = $this->latestBits($statsBody, 'netv6', $direction);
-            $snapshot[$key] = [
-                'used' => $v4 !== null || $v6 !== null ? (int) round(((float) $v4 + (float) $v6) / 1000) : null,
-                'limit' => null,
-            ];
+        } catch (\Throwable) {
+            // A cache store without lock support keeps the old best effort.
+            $lock = null;
         }
 
-        // Disk I/O and swap are rates (blocks per second), not space: the API
-        // never says how full a filesystem is, so the tiles are counters and
-        // the plan's allowance stands in for usage. The rate is converted to
-        // blocks per minute before rounding, because PNLCS stores whole
-        // numbers and a sub-1 block/s average would truncate to 0.
-        foreach (['io' => 'disk_io', 'swap' => 'swap'] as $series => $key) {
-            $rate = $statsBody !== [] ? $this->lastReading((array) ($statsBody['io'][$series] ?? [])) : null;
-            $snapshot[$key] = [
-                'used' => $rate !== null ? (int) round($rate * self::IO_BLOCKS_PER_MINUTE) : null,
-                'limit' => null,
-            ];
-        }
+        try {
+            $instance = $api->get("linode/instances/{$id}");
+            $transfer = $api->get("linode/instances/{$id}/transfer");
+            $stats = $api->get("linode/instances/{$id}/stats");
 
-        if ($transfer['ok']) {
-            $quotaGb = (float) ($transfer['data']['quota'] ?? 0);
-            if ($quotaGb <= 0) {
-                // Some accounts pool transfer and report no per-instance
-                // quota; the plan's included transfer is the allowance.
-                $quotaGb = (float) ($specs['transfer'] ?? 0);
+            if (! $instance['ok'] && ! $transfer['ok'] && ! $stats['ok']) {
+                // Remember the failure briefly so a burst of page views does
+                // not keep hitting the shared provider rate limit.
+                Cache::put($negativeKey, true, now()->addSeconds(15));
+
+                return [];
             }
 
-            $snapshot['bandwidth'] = [
-                'used' => (float) ($transfer['data']['used'] ?? 0),
-                // Bytes are whole: the API's quota is GB, so the product is a
-                // float unless it is rounded back to an int.
-                'limit' => $quotaGb > 0 ? (int) round($quotaGb * 1073741824) : null,
-            ];
-        }
+            // The platform's hourly poll calls this method for a module that
+            // declares a usage provider - it never calls usageUpdate() then, so
+            // the record sync, activity/snapshot warming and transfer billing
+            // have to ride along here. The guard keeps the live-usage endpoint
+            // (same method, once per page view) from repeating that work.
+            $this->refreshHourlyState($service, $server, $instance, $transfer, $stats);
 
-        // Only a real reading is cached: an all-null page would otherwise
-        // hide the next successful poll for the cache lifetime.
-        if ($instance['ok'] || $transfer['ok'] || $stats['ok']) {
-            Cache::put($cacheKey, $snapshot, now()->addSeconds(15));
-        }
+            $specs = $instance['ok'] ? (array) ($instance['data']['specs'] ?? []) : [];
+            $snapshot = [];
 
-        return $snapshot;
+            // Every declared metric is always returned, with null while Linode has
+            // no reading (a new instance reports no stats for ~15 minutes): the
+            // customer strip redraws only what it gets, so a missing key removed
+            // the tile instead of showing it as waiting.
+            // The stats endpoint's body is {data: {cpu, netv4, netv6, io}, title}:
+            // the series live one level below the response's own data key. The
+            // published schema describes the inner object instead, so an
+            // unwrapped body is read too.
+            $statsBody = [];
+            if ($stats['ok']) {
+                $body = (array) $stats['data'];
+                $statsBody = is_array($body['data'] ?? null) ? $body['data'] : $body;
+            }
+
+            $cpu = null;
+            if ($statsBody !== []) {
+                // The latest reading of Linode's 24-hour series, in percent.
+                $reading = $this->lastReading((array) ($statsBody['cpu'] ?? []));
+                if ($reading !== null) {
+                    $cpu = round($reading, 1);
+                }
+            }
+            $snapshot['cpu'] = ['used' => $cpu, 'limit' => 100];
+
+            // Public network throughput, both IP versions, in kbit/s. The
+            // platform stores whole numbers, so the finer unit is used.
+            foreach (['in' => 'network_in', 'out' => 'network_out'] as $direction => $key) {
+                $v4 = $this->latestBits($statsBody, 'netv4', $direction);
+                $v6 = $this->latestBits($statsBody, 'netv6', $direction);
+                $snapshot[$key] = [
+                    'used' => $v4 !== null || $v6 !== null ? (int) round(((float) $v4 + (float) $v6) / 1000) : null,
+                    'limit' => null,
+                ];
+            }
+
+            // Disk I/O and swap are rates (blocks per second), not space: the API
+            // never says how full a filesystem is, so the tiles are counters and
+            // the plan's allowance stands in for usage. The rate is converted to
+            // blocks per minute before rounding, because PNLCS stores whole
+            // numbers and a sub-1 block/s average would truncate to 0.
+            foreach (['io' => 'disk_io', 'swap' => 'swap'] as $series => $key) {
+                $rate = $statsBody !== [] ? $this->lastReading((array) ($statsBody['io'][$series] ?? [])) : null;
+                $snapshot[$key] = [
+                    'used' => $rate !== null ? (int) round($rate * self::IO_BLOCKS_PER_MINUTE) : null,
+                    'limit' => null,
+                ];
+            }
+
+            if ($transfer['ok']) {
+                $quotaGb = (float) ($transfer['data']['quota'] ?? 0);
+                if ($quotaGb <= 0) {
+                    // Some accounts pool transfer and report no per-instance
+                    // quota; the plan's included transfer is the allowance.
+                    $quotaGb = (float) ($specs['transfer'] ?? 0);
+                }
+
+                $snapshot['bandwidth'] = [
+                    'used' => (float) ($transfer['data']['used'] ?? 0),
+                    // Bytes are whole: the API's quota is GB, so the product is a
+                    // float unless it is rounded back to an int.
+                    'limit' => $quotaGb > 0 ? (int) round($quotaGb * 1073741824) : null,
+                ];
+            }
+
+            // Only a real reading is cached: an all-null page would otherwise
+            // hide the next successful poll for the cache lifetime.
+            if ($instance['ok'] || $transfer['ok'] || $stats['ok']) {
+                Cache::put($cacheKey, $snapshot, now()->addSeconds(15));
+                Cache::forget($negativeKey);
+            }
+
+            return $snapshot;
+        } finally {
+            $lock?->release();
+        }
     }
 
     /**
@@ -1906,9 +1955,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRescue(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -1963,9 +2016,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverSnapshot(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance to snapshot.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance to snapshot.', 'NO_INSTANCE', false);
         }
 
@@ -2000,9 +2057,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRefresh(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -2048,9 +2109,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRename(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -2087,9 +2152,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverPassword(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -2245,9 +2314,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRestore(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -2309,13 +2382,17 @@ final class LinodeModule extends AbstractServerModule implements
     /**
      * Wipe the instance and install the image again. Destructive: the
      * customer types the server name to confirm, and the new root password is
-     * mailed rather than shown where it would be logged.
+     * stored on the service rather than shown or mailed.
      */
     public function serverRebuild(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -2429,9 +2506,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     public function serverRdns(Service $service): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -3260,9 +3341,13 @@ final class LinodeModule extends AbstractServerModule implements
      */
     private function power(Service $service, string $action, string $successMessage): array
     {
-        $server = $this->getServer($service);
         $id = $this->instanceId($service);
-        if (! $server || $id === null) {
+        if ($id === null) {
+            return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
+        }
+
+        $server = $this->getServer($service);
+        if (! $server) {
             return $this->fail('This service has no instance.', 'NO_INSTANCE', false);
         }
 
@@ -3329,6 +3414,12 @@ final class LinodeModule extends AbstractServerModule implements
      */
     private function clientActionSpecs(Service $service): array
     {
+        // Only a provisioned service has an instance for these actions; an
+        // unprovisioned one must not let getServer() bind it to a server.
+        if ($this->instanceId($service) === null) {
+            return [];
+        }
+
         $data = $this->getModuleData($service);
         $status = (string) ($data['linode_status'] ?? '');
         $busy = $status === '' || in_array($status, self::BUSY_STATUSES, true);
